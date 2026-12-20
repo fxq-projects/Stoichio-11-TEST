@@ -57,8 +57,60 @@
   } catch {
     alert('Browser storage unavailable. Changes may not persist.')
   }
+  // Display only. Never rewrite drafts, stored answers or grading keys.
+  const smallDigits = s => s.replace(/\d/g,n=>'₀₁₂₃₄₅₆₇₈₉'[n])
+  const upperDigits = s => s.replace(/[0-9+−-]/g,n=>n==='+'?'⁺':n==='-'||n==='−'?'⁻':'⁰¹²³⁴⁵⁶⁷⁸⁹'[n])
+  function chemistry(value) {
+    return String(value??'')
+      .replace(/\\(?:ce|mathrm|text)\{([^{}]+)\}/g,'$1')
+      .replace(/([A-Za-z)\]])_(?:\{(\d+)\}|(\d+))/g,(_,a,b,c)=>a+smallDigits(b||c))
+      .replace(/\^(?:\{([+−-]?\d+[+−-]?|[+−-])\}|([+−-]?\d+[+−-]?|[+−-]))/g,(_,a,b)=>upperDigits(a||b))
+      .replace(/\b(cm|dm|mm|m)([23])\b/g,(_,u,n)=>u+upperDigits(n))
+      .replace(/(^|[^a-zA-Z])((?:[A-Z][a-z]?|\([A-Z][A-Za-z0-9₀-₉]*\)|\[[A-Z][A-Za-z0-9₀-₉()]*\])[0-9₀-₉]*(?:(?:[A-Z][a-z]?|\([A-Z][A-Za-z0-9₀-₉]*\))[0-9₀-₉]*)*)([+−-]?)(?![A-Za-z])/g,
+        (whole,left,f,sign,offset,source)=>{
+          const elements=f.match(/[A-Z][a-z]?/g)||[]
+          if(!elements.length||!elements.every(a=>Object.hasOwn(PT,a)))return whole
+          const next=source.slice(offset+whole.length)
+          if(sign&&(/^[0-9A-Za-z]/.test(next)||/^\s*(?:>|→)/.test(next)))return left+smallDigits(f)+sign
+          if(sign&&/^[A-Z][a-z]?[2-9]$/.test(f)&&!/^([HONFIS]|Cl|Br)\d$/.test(f))
+            return left+f.slice(0,-1)+upperDigits(f.slice(-1)+sign)
+          const charge=sign&&(!next||/^[\s.,;:)(]/.test(next))
+          return left+smallDigits(f)+(charge?upperDigits(sign):sign)
+        })
+      .replace(/\s*->\s*/g,' → ')
+  }
+  const chemHTML = s=>E(chemistry(s))
+  const sheetStyle=document.createElement('style')
+  sheetStyle.textContent=`
+    #study-wait{margin:12px 0;max-width:610px;color:#205f4b;font-size:14px;scroll-margin:100px 0}
+    #study-wait .status{display:flex;gap:9px;align-items:center}
+    #study-wait .status:before{content:'';width:7px;height:7px;border-radius:50%;background:#108462}
+    #study-wait button{font-size:14px;padding:7px 12px}
+    #study-wait .verify{max-width:360px}
+    #study-wait .permission{border-left:3px solid #157757;background:#f1f8f4;padding:12px 16px}
+    #study-wait .permission p{font-size:14px;margin:0 0 9px}
+    #study-wait .permission button{margin:0 8px 2px 0}
+    #study-wait .cancel-task{border:none;color:#466358;background:none;text-decoration:underline;margin-left:auto}
+    #desk button:disabled{cursor:wait}
+    body.paper-open{overflow:hidden}
+    #sheet-view{position:fixed;inset:0;background:#e9eeeb;overflow:auto;z-index:1000;overscroll-behavior:contain}
+    #sheet-view .bar{position:sticky;top:0;background:white;border-bottom:1px solid #cee0d6;z-index:2}
+    #sheet-view .tools{display:flex;gap:8px;align-items:center;padding:12px 14px;flex-wrap:wrap;max-width:910px;margin:auto}
+    #sheet-view .tools strong{margin-right:auto;color:#0c5d46}
+    #sheet-view .tools button{padding:8px 13px;font-size:14px}
+    #sheet-view .tools small{width:100%;color:#556860}
+    #sheet-view .sheet{display:block;width:min(794px,96%);height:auto;margin:20px auto;background:white;box-shadow:0 1px 7px #23382c20}
+    @media print{
+      body.paper-open>*:not(#sheet-view),#sheet-view .bar{display:none!important}
+      html:has(body.paper-open),body.paper-open,#sheet-view{margin:0!important;padding:0!important;overflow:visible!important;position:static!important;background:white!important;height:auto!important}
+      #sheet-view .sheet{display:block;width:100%;height:auto;margin:0;box-shadow:none;break-inside:avoid;break-after:page;page:stoichioSheet}
+      #sheet-view .sheet:last-child{break-after:auto}
+      @page stoichioSheet{size:A4 portrait;margin:0}
+    }`
+  document.head.append(sheetStyle)
+
   const btn = (title, act, style = 'plain') =>
-    `<button class="${style}" onclick="S.run(()=>S.${act})">${E(title)}</button>`
+    `<button class="${style}" onclick="S.run(()=>S.${act},this)">${style==='flip'?chemHTML(title):E(title)}</button>`
   const actions = (...b) => '<div class="actions">' + b.join('') + '</div>'
   const input = (id, label, value = '', type = 'text', attr = '') =>
     `<label>${E(label)}<input id="${id}" type="${type}" value="${E(value)}" ${attr}></label>`
@@ -69,9 +121,9 @@
   const check = (id, title, on = false) =>
     `<label><input type="checkbox" id="${id}" ${on ? 'checked' : ''}> ${E(title)}</label>`
   const box = (t) => '<div class="wash">' + t + '</div>',
-    para = (t) => '<p class="pre">' + E(t) + '</p>',
-    hint = (t) => '<p class="muted">' + E(t) + '</p>',
-    h = (t) => '<h1>' + E(t) + '</h1>'
+    para = (t) => '<p class="pre">' + chemHTML(t) + '</p>',
+    hint = (t) => '<p class="muted">' + chemHTML(t) + '</p>',
+    h = (t) => '<h1>' + chemHTML(t) + '</h1>'
   const remote = location.origin === 'https://fxq-projects.github.io' &&
     location.pathname.startsWith('/Stoichio-11-TEST/')
   const endpoint = 'https://stoichio-ai.fxq-projects.workers.dev'
@@ -82,62 +134,106 @@
     try {
       r = await fetch(endpoint + url, {
         credentials: 'omit', referrerPolicy: 'no-referrer',
-        signal: AbortSignal.timeout(100000), ...options
+        signal: typeof AbortSignal.any==='function'?AbortSignal.any([controller.signal,AbortSignal.timeout(100000)]):controller.signal, ...options
       })
       data = await r.json()
     } catch {
+      if(controller.signal.aborted)throw cancelled()
       throw Error('Cannot reach Stoichio AI. Check your connection and the Worker deployment. Bank practice still works.')
     }
     assert(r.ok, data.error || 'The AI service is unavailable.')
     return data
   }
-  async function verification(){
-    if (!publicKey) publicKey = (await requestJSON('/config')).key
-    assert(publicKey, 'Missing verification site key.')
-    if(!window.turnstile) await new Promise((resolve,reject)=>{
-      const script = document.createElement('script')
-      const fail = () => {script.remove();reject(Error('Cloudflare verification could not load. Check your browser settings.'))}
-      const timer = setTimeout(fail,18000)
-      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
-      script.onload = () => { clearTimeout(timer);resolve() }
-      script.onerror = () => { clearTimeout(timer);fail() }
-      document.head.append(script)
-    })
+  // The status line sits beside the action the student chose.
+  let waiting, controller, widgetScript
+  function statusLine(text) {
+    if(!waiting)return
+    if(!waiting.isConnected)desk.append(waiting)
+    waiting.querySelector('output').textContent=text
+  }
+  function cancelled(){return Error('Request cancelled.')}
+  function inlineConsent(){
     return new Promise((resolve,reject)=>{
-      const dialog = document.createElement('dialog')
-      dialog.style.cssText = 'padding:18px;border:1px solid #a6c9bb;border-radius:8px;color:#174632;max-width:96vw'
-      dialog.innerHTML = '<b>Checking your request</b><div style="margin:14px 0"></div><button class="plain">Cancel</button>'
-      document.body.append(dialog)
-      dialog.showModal()
+      const panel=waiting.querySelector('.permission')
+      panel.hidden=false
+      waiting.querySelector('.status').hidden=true
+      waiting.querySelector('.status').style.display='none'
+      panel.innerHTML='<p>Use Cloudflare Workers AI for this visit? Your question, selected text notes, recent chat or answers for marking will be sent to Cloudflare. Leave out personal details.</p><button type="button">Allow for this visit</button><button type="button" class="plain">Cancel</button>'
+      panel.querySelector('button').onclick=()=>{
+        verifiedConsent=true
+        panel.hidden=true
+        const line=waiting.querySelector('.status')
+        line.hidden=false;line.style.display=''
+        resolve()
+      }
+      panel.querySelector('.plain').onclick=()=>reject(cancelled())
+      panel.scrollIntoView({block:'nearest'})
+    })
+  }
+  async function verification(){
+    const signal=controller.signal
+    if(!window.turnstile&&!widgetScript){
+      widgetScript=new Promise((resolve,reject)=>{
+        const script=document.createElement('script')
+        const error=()=>{script.remove();reject(Error('Verification could not load. Check your browser settings.'))}
+        const timer=setTimeout(error,18000)
+        script.src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
+        script.async=true
+        script.onload=()=>{clearTimeout(timer);resolve()}
+        script.onerror=()=>{clearTimeout(timer);error()}
+        document.head.append(script)
+      }).catch(e=>{widgetScript=null;throw e})
+    }
+    const [key]=await Promise.all([publicKey||requestJSON('/config').then(r=>r.key),widgetScript])
+    if(signal.aborted)throw cancelled()
+    assert(key,'Missing verification site key.')
+    publicKey=key
+    return new Promise((resolve,reject)=>{
+      const anchor=waiting.querySelector('.verify')
       let id,done=false
-      function finish(token, msg) {
+      const abort=()=>finish(null,'Request cancelled.')
+      function finish(token,message){
         if(done)return
         done=true
         clearTimeout(timer)
-        if(id!=null)window.turnstile.remove(id)
-        dialog.close()
-        dialog.remove()
-        if(token) resolve(token)
-        else reject(Error(msg || 'Cloudflare verification failed. Please retry.'))
+        signal.removeEventListener('abort',abort)
+        if(id!=null)try{window.turnstile.remove(id)}catch{}
+        anchor.replaceChildren()
+        if(token)resolve(token)
+        else reject(Error(message||'Verification expired. Try again.'))
       }
-      const timer=setTimeout(()=>finish(),100000)
-      dialog.oncancel=dialog.querySelector('button').onclick=()=>finish(null,'Request cancelled.')
-      try {
-        id=window.turnstile.render(dialog.querySelector('div'),{
-          sitekey:publicKey, action:'stoichio',size:'flexible',
-          callback:t=>finish(t),'error-callback':()=>finish(),'expired-callback':()=>finish()
+      const timer=setTimeout(()=>finish(),115000)
+      signal.addEventListener('abort',abort,{once:true})
+      try{
+        id=window.turnstile.render(anchor,{
+          sitekey:publicKey,action:'stoichio',appearance:'interaction-only',
+          size:anchor.clientWidth<300?'compact':'flexible',
+          'before-interactive-callback':()=>{
+            if(done)return
+            statusLine('Complete the check below to continue.')
+            requestAnimationFrame(()=>waiting?.scrollIntoView({block:'center'}))
+          },
+          callback:token=>finish(token),
+          'error-callback':code=>{
+            publicKey=null
+            finish(null,'Verification failed'+(/^\d+$/.test(code)?' ('+code+')':'')+'. Please retry.')
+            return true
+          },
+          'expired-callback':()=>finish(),
+          'timeout-callback':()=>finish()
         })
-      } catch { finish() }
+      }catch{finish(null,'Unable to start verification. Refresh this page and retry.')}
     })
   }
   async function cloud(data){
     assert(!data.images?.length, 'Hosted AI accepts text only. Deselect photos and paste the relevant text.')
     assert(JSON.stringify(data).length<=25000,'Use shorter notes or a smaller set.')
-    if(!verifiedConsent){
-      assert(confirm('Use Cloudflare Workers AI for this visit? AI requests send your question, selected text notes, recent chat or answers for marking. Remove names and private information first. Cancel to keep using offline tools.'),'AI request cancelled.')
-      verifiedConsent=true
-    }
+    if(!verifiedConsent)await inlineConsent()
+    waiting.querySelector('.cancel-task').hidden=false
+    const label=data.task==='Ask'?'Preparing your answer…':data.task==='Mark'?'Reviewing your working…':data.task==='Guide'?'Writing your guide…':'Creating items '+(1+data.offset)+'–'+(data.offset+data.count)+'…'
+    statusLine(label)
     const token=await verification()
+    statusLine(label)
     return requestJSON('/ai',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,data})})
   }
 
@@ -147,6 +243,7 @@
     ? 'Local server selected. AI needs llama.cpp and the model running. Check generated chemistry before relying on it.'
     : 'AI and document extraction need the local server. Open the project README for setup. Bank practice, text notes and manual decks work here.'
   function notify(t, hold = false) {
+    if(hold && waiting && t.startsWith('Creating items')){statusLine(t);return}
     clearTimeout(noticeTimer)
     $('notice').textContent = t
     if (!hold) noticeTimer = setTimeout(() => notify('', true), 7000)
@@ -391,7 +488,7 @@
       }
       list += row(
         '<strong>' +
-          E(s.topic) +
+          chemHTML(s.topic) +
           '</strong>' +
           hint(
             [
@@ -1187,7 +1284,7 @@
             ? q.options
                 .map(
                   (a, i) =>
-                    `<label class="choice"><input type="${q.correct.length > 1 ? 'checkbox' : 'radio'}" name="pick" value="${i}" ${q.draft?.includes(a) ? 'checked' : ''} ${locked ? 'disabled' : ''} onchange="S.draft()"> ${E(a)}</label>`,
+                    `<label class="choice"><input type="${q.correct.length > 1 ? 'checkbox' : 'radio'}" name="pick" value="${i}" ${q.draft?.includes(a) ? 'checked' : ''} ${locked ? 'disabled' : ''} onchange="S.draft()"> ${chemHTML(a)}</label>`,
                 )
                 .join('')
             : area('written', 'Your answer and working', q.draft).replace(
@@ -1443,50 +1540,180 @@
       render()
     }
   }
-  function print(answers) {
-    const s = active,
-      el = document.createElement('div')
-    el.id = 'paper'
-    el.innerHTML =
-      '<b>STOICHIO &nbsp; / &nbsp; ' +
-      (answers ? 'WORKED ANSWERS' : 'CHEMISTRY') +
-      '</b>' +
-      h(s.topic) +
-      hint(
-        (s.ai ? s.level + ' · ' : '') +
-          total(s) +
-          ' marks' +
-          (s.minutes ? ' · ' + s.minutes + ' minutes' : ''),
-      ) +
-      (answers
-        ? ''
-        : '<p>Name __________________________________ Date ______________</p>') +
-      s.items
-        .map(
-          (q, i) =>
-            '<article><b>' +
-            (i + 1) +
-            ' &nbsp; [' +
-            q.marks +
-            ']</b>' +
-            promptHTML(q) +
-            (answers
-              ? solution({ ...q, feedback: null })
-              : q.options?.length
-                ? q.options
-                    .map((a, j) => para(String.fromCharCode(65 + j) + '. ' + a))
-                    .join('')
-                : '<div class="line"></div>'.repeat(
-                    Math.min(12, 2 + q.marks * 2),
-                  )) +
-            '</article>',
-        )
-        .join('')
-    document.body.append(el)
-    document.body.classList.add('printing')
-    window.print()
-    el.remove()
-    document.body.classList.remove('printing')
+  // One layout for preview, browser printing and direct PDF downloads.
+  function layout(s,answers){
+    const pages=[], canvas=document.createElement('canvas'), ctx=canvas.getContext('2d')
+    const green='#086548',ink='#152e27',muted='#4c625b',rule='#b9cec3'
+    const base='Arial, Helvetica, sans-serif'
+    let page,y
+    const text=(x,y,t,size=11,bold=false,color=ink,align='start')=>
+      `<text x="${x}" y="${y}" fill="${color}" font-size="${size}" font-weight="${bold?700:400}" text-anchor="${align}">${E(t)}</text>`
+    const line=(x,y,end=551,color=rule)=>`<path d="M${x} ${y}H${end}" stroke="${color}" stroke-width=".65"/>`
+    function wrap(v,w,size,bold){
+      ctx.font=(bold?'bold ':'')+size+'px '+base
+      const rows=[]
+      for(const p of chemistry(v).replace(/[\u0000-\u0009\u000b-\u001f]/g,' ').split('\n')){
+        let row=''
+        for(const word of p.trim().split(/\s+/)){
+          if(!word)continue
+          if(row && ctx.measureText(row+' '+word).width>w){rows.push(row);row=''}
+          if(ctx.measureText(word).width>w){
+            for(const ch of word){
+              if(ctx.measureText(row+ch).width>w){rows.push(row);row=''}
+              row+=ch
+            }
+          }else row+=(row?' ':'')+word
+        }
+        if(row)rows.push(row)
+      }
+      return rows
+    }
+    const type=answers?'ANSWER BOOKLET':s.kind==='Exam'?'PRACTICE EXAM':'WORKSHEET'
+    const title=wrap(s.topic,502,20,true)
+    function start(){
+      page=[text(44,44,'Stoichio',17,true,green),text(551,43,type,9,true,green,'end'),line(44,56,551,green)]
+      pages.push(page)
+      y=78
+      if(pages.length===1){
+        for(const t of title){page.push(text(44,y+7,t,20,true));y+=24}
+        const meta=[s.ai?s.level:'Chemistry',s.difficulty,s.items.length+' questions',total(s)+' marks',s.minutes?s.minutes+' min':''].filter(Boolean).join('   /   ')
+        page.push(text(44,y+5,meta,10,false,muted)); y+=22
+        if(!answers){
+          page.push(text(44,y+11,'Name',10),line(78,y+13,363),text(395,y+11,'Date',10),line(424,y+13))
+          y+=27
+        }
+      }else{
+        page.push(text(44,73,wrap(s.topic,491,10,true)[0]||'',10,true,muted))
+        y=90
+      }
+    }
+    start()
+    for(let i=0;i<s.items.length;i++){
+      const q=s.items[i],parts=[]
+      const space=h=>parts.push({h,draw:()=>''})
+      function paragraph(t,size=11,bold=false,color=ink,x=74){
+        for(const row of wrap(t,547-x,size,bold))
+          parts.push({h:size+5,draw:p=>text(x,p+size,row,size,bold,color)})
+      }
+      paragraph(q.q,11.5)
+      const graph=ChemLab.graph(q.graph)
+      if(graph)parts.push({h:169,draw:p=>'<g transform="translate(156 '+p+') scale(.55)">'+graph.replace('<svg width="540"','<svg width="540" height="300"')+'</g>'})
+      if(answers){
+        space(6)
+        const correct=q.options?.length?q.options.flatMap((v,j)=>q.correct?.includes(v)?[String.fromCharCode(65+j)]:[]).join(', '):''
+        paragraph((correct?'Answer '+correct+'   ·   ':'Answer   ·   ')+(q.answer||q.correct?.join(', ')||''),11,true,green)
+        if(q.why&&q.why!==q.answer){space(4);paragraph(q.why)}
+        if(q.rubric){space(5);paragraph('Marking guide   ·   '+q.rubric,10,false,muted)}
+      }else if(q.options?.length){
+        for(const [j,a] of q.options.entries()){
+          space(4)
+          const from=parts.length
+          paragraph(a,11,false,ink,99)
+          if(parts[from]){
+            const draw=parts[from].draw
+            parts[from].draw=p=>text(77,p+11,String.fromCharCode(65+j),10,true,green)+draw(p)
+          }
+        }
+      }else{
+        for(let n=0;n<Math.min(12,Math.max(3,q.marks+2));n++)
+          parts.push({h:24,draw:p=>line(74,p+22)})
+      }
+      const height=parts.reduce((a,b)=>a+b.h,0)+39
+      if(y+height>785 && (height<=695||y>545))start()
+      function heading(more){
+        page.push(line(44,y),text(44,y+19,'Q'+(i+1)+(more?'   /   continued':''),10,true,green),
+          text(551,y+19,q.marks+(q.marks===1?' mark':' marks'),9.5,true,muted,'end'))
+        y+=27
+      }
+      heading(false)
+      for(const part of parts){
+        if(y+part.h>785){start();heading(true)}
+        page.push(part.draw(y));y+=part.h
+      }
+      y+=12
+    }
+    return pages.map((items,i)=>
+      `<svg xmlns="http://www.w3.org/2000/svg" class="sheet" viewBox="0 0 595 842" width="595" height="842" font-family="${base}" role="img" aria-label="Page ${i+1}"><rect width="595" height="842" fill="white"/>${items.join('')}${line(44,796)}${text(44,814,answers?'Stoichio    /    Worked answers':'Stoichio    /    Chemistry',9,false,muted)}${text(551,814,(i+1)+'   /   '+pages.length,9,true,muted,'end')}</svg>`)
+  }
+
+  // Encode a page at a time so downloads do not require a PDF service.
+  async function pdfBlob(sheets,progress){
+    const chunks=[], offsets=[0], encoder=new TextEncoder()
+    let bytes=0
+    const write=v=>{const a=typeof v==='string'?encoder.encode(v):v;chunks.push(a);bytes+=a.length}
+    function obj(n,body){offsets[n]=bytes;write(n+' 0 obj\n'+body+'\nendobj\n')}
+    write('%PDF-1.4\n%âãÏÓ\n')
+    obj(1,'<< /Type /Catalog /Pages 2 0 R >>')
+    obj(2,'<< /Type /Pages /Count '+sheets.length+' /Kids ['+sheets.map((_,i)=>(3+3*i)+' 0 R').join(' ')+'] >>')
+    const c=document.createElement('canvas')
+    c.width=1785;c.height=2526
+    const ctx=c.getContext('2d',{alpha:false})
+    for(const [i,svg] of sheets.entries()){
+      progress(i+1)
+      const img=new Image(), url=URL.createObjectURL(new Blob([svg.replace('width="595" height="842"','width="1785" height="2526"')],{type:'image/svg+xml;charset=utf-8'}))
+      try{
+        img.src=url;await img.decode()
+        ctx.fillStyle='white';ctx.fillRect(0,0,c.width,c.height)
+        ctx.drawImage(img,0,0,c.width,c.height)
+      }finally{URL.revokeObjectURL(url)}
+      const jpg=await new Promise(resolve=>c.toBlob(resolve,'image/jpeg',.94))
+      if(!jpg||jpg.type!=='image/jpeg')throw Error()
+      const n=3+i*3
+      obj(n,`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im ${n+2} 0 R >> >> /Contents ${n+1} 0 R >>`)
+      const ops='q 595 0 0 842 0 0 cm /Im Do Q'
+      obj(n+1,'<< /Length '+ops.length+' >>\nstream\n'+ops+'\nendstream')
+      offsets[n+2]=bytes
+      write((n+2)+' 0 obj\n<< /Type /XObject /Subtype /Image /Width 1785 /Height 2526 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length '+jpg.size+' >>\nstream\n')
+      write(new Uint8Array(await jpg.arrayBuffer()));write('\nendstream\nendobj\n')
+    }
+    c.width=c.height=1
+    const xref=bytes
+    write('xref\n0 '+offsets.length+'\n0000000000 65535 f \n')
+    for(const offset of offsets.slice(1))write(String(offset).padStart(10,'0')+' 00000 n \n')
+    write('trailer\n<< /Size '+offsets.length+' /Root 1 0 R >>\nstartxref\n'+xref+'\n%%EOF\n')
+    return new Blob(chunks,{type:'application/pdf'})
+  }
+  function print(answers){
+    if($('sheet-view'))return
+    const s=active, back=document.activeElement, title=document.title
+    const sheets=layout(s,answers)
+    const name='Stoichio - '+chemistry(s.topic).replace(/[\\/:*?"<>|]/g,' ').slice(0,65)+(answers?' - Answers':' - Worksheet')
+    const view=document.createElement('div')
+    view.id='sheet-view';view.setAttribute('role','dialog');view.setAttribute('aria-modal','true')
+    view.setAttribute('aria-label','Print preview')
+    view.innerHTML='<div class="bar"><div class="tools"><strong>'+(answers?'Answer booklet':'Question paper')+' · '+sheets.length+' page'+(sheets.length===1?'':'s')+'</strong><button id="save-sheet">Download PDF</button><button class="plain" id="print-sheet">Print</button><button class="plain" id="close-sheet">Close</button><small role="status">A4 preview · For selectable text, choose Print → Save as PDF.</small></div></div>'+sheets.join('')
+    const outside=[...document.body.children].filter(e=>['MAIN','HEADER','FOOTER'].includes(e.tagName))
+    outside.forEach(e=>e.inert=true)
+    document.title=name
+    document.body.classList.add('paper-open')
+    document.body.append(view)
+    function close(){
+      document.removeEventListener('keydown',escape)
+      document.title=title;view.remove();document.body.classList.remove('paper-open')
+      outside.forEach(e=>e.inert=false)
+      back?.focus({preventScroll:true})
+    }
+    function escape(e){if(e.key==='Escape')close()}
+    document.addEventListener('keydown',escape)
+    $('print-sheet').onclick=()=>window.print()
+    $('close-sheet').onclick=close
+    const saveButton=$('save-sheet'),info=view.querySelector('small')
+    saveButton.onclick=async()=>{
+      saveButton.disabled=true
+      try{
+        const blob=await pdfBlob(sheets,i=>{
+          if(!view.isConnected)throw Error()
+          info.textContent='Preparing page '+i+' of '+sheets.length+'…'
+        })
+        if(!view.isConnected)return
+        const link=document.createElement('a'),url=URL.createObjectURL(blob)
+        link.href=url;link.download=name+'.pdf';view.append(link);link.click();link.remove()
+        setTimeout(()=>URL.revokeObjectURL(url),60000)
+        info.textContent='Download requested. If it did not start, choose Print → Save as PDF.'
+      }catch{info.textContent='Download unavailable in this browser. Choose Print → Save as PDF.'}
+      finally{saveButton.disabled=false}
+    }
+    saveButton.focus()
   }
   setInterval(() => {
     if (!active?.end || active.done) return
@@ -1678,29 +1905,36 @@
     save()
     showDeck()
   }
-  async function run(fn) {
-    if (busy) return
-    try {
+  async function run(fn,source){
+    if(busy)return
+    let locked=[]
+    try{
       notify('')
-      const result = fn()
-      if (result instanceof Promise) {
-        busy = true
-        document.querySelector('main').inert = true
-        document.querySelector('header').inert = true
-        if (!$('notice').textContent) notify('Working…', true)
+      busy=true
+      controller=new AbortController()
+      waiting=document.createElement('div')
+      waiting.id='study-wait'
+      waiting.innerHTML='<div class="permission" hidden></div><div class="status"><output aria-live="polite">Working…</output><button type="button" class="cancel-task">Cancel</button></div><div class="verify"></div>'
+      waiting.querySelector('.cancel-task').onclick=()=>controller.abort()
+      const target=source?.closest('.actions')||source
+      if(target&&desk.contains(target))target.after(waiting)
+      else desk.append(waiting)
+      const result=fn()
+      if(result instanceof Promise){
+        locked=[...document.querySelectorAll('main button,header button,main input,main textarea,main select,header .brand')].filter(e=>!e.inert&&!waiting.contains(e))
+        locked.forEach(e=>e.inert=true)
+        if(!waiting.isConnected)desk.append(waiting)
+        if(!remote||(!waiting.querySelector('.permission').hidden))waiting.querySelector('.cancel-task').hidden=true
         await result
-        if (
-          $('notice').textContent === 'Working…' ||
-          $('notice').textContent.startsWith('Creating items')
-        )
-          notify('')
       }
-    } catch (e) {
-      notify(e.message || 'Please try again.')
-    } finally {
-      busy = false
-      document.querySelector('main').inert = false
-      document.querySelector('header').inert = false
+    }catch(e){
+      notify(e.name==='AbortError'?'Request cancelled.':e.message||'Please try again.')
+    }finally{
+      locked.forEach(e=>e.inert=false)
+      waiting?.remove()
+      waiting=null
+      controller=null
+      busy=false
     }
   }
   window.S = {
