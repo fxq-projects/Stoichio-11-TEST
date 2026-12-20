@@ -1,0 +1,1703 @@
+;(() => {
+  'use strict'
+  const $ = (id) => document.getElementById(id),
+    val = (id) => $(id).value.trim(),
+    E = esc,
+    desk = $('desk')
+  const local = location.origin === 'http://127.0.0.1:8765'
+  const levels = [
+    'Junior secondary',
+    'Cambridge IGCSE',
+    'Cambridge O Level',
+    'Australian senior secondary',
+    'IB Chemistry SL',
+    'IB Chemistry HL',
+    'A Level Chemistry',
+    'Introductory university',
+  ]
+  const formats = [
+    'Mixed',
+    'Multiple choice',
+    'Multiple selection',
+    'True or false',
+    'Fill in the blank',
+    'Short written response',
+    'Extended response',
+    'Calculations',
+    'Chemical equation balancing',
+    'Data interpretation',
+    'Graph analysis',
+    'Experimental analysis',
+  ]
+  const tabs = ['Library', 'Create', 'Ask', 'Notes', 'Cards', 'Lab', 'Profile']
+  const fresh = () => ({
+    notes: [],
+    sessions: [],
+    decks: [],
+    level: levels[1],
+    folder: 'Chemistry',
+  })
+  let db = fresh(),
+    page,
+    active,
+    deck,
+    queue = [],
+    flip = false,
+    editing = -1,
+    profile = '',
+    key,
+    salt,
+    serial = Promise.resolve(),
+    busy = false,
+    noticeTimer
+  const guest = 'stoichio.v1',
+    prefix = guest + '.profile.'
+  try {
+    db = JSON.parse(localStorage.getItem(guest)) || fresh()
+  } catch {
+    alert('Browser storage unavailable. Changes may not persist.')
+  }
+  const btn = (title, act, style = 'plain') =>
+    `<button class="${style}" onclick="S.run(()=>S.${act})">${E(title)}</button>`
+  const actions = (...b) => '<div class="actions">' + b.join('') + '</div>'
+  const input = (id, label, value = '', type = 'text', attr = '') =>
+    `<label>${E(label)}<input id="${id}" type="${type}" value="${E(value)}" ${attr}></label>`
+  const area = (id, label, value = '') =>
+    `<label>${E(label)}<textarea maxlength="80000" id="${id}">${E(value)}</textarea></label>`
+  const select = (id, title, opts, v) =>
+    `<label>${E(title)}<select id="${id}">${opts.map((o) => `<option ${o === v ? 'selected' : ''}>${E(o)}</option>`).join('')}</select></label>`
+  const check = (id, title, on = false) =>
+    `<label><input type="checkbox" id="${id}" ${on ? 'checked' : ''}> ${E(title)}</label>`
+  const box = (t) => '<div class="wash">' + t + '</div>',
+    para = (t) => '<p class="pre">' + E(t) + '</p>',
+    hint = (t) => '<p class="muted">' + E(t) + '</p>',
+    h = (t) => '<h1>' + E(t) + '</h1>'
+  const setup = local
+    ? 'Local server selected. AI needs llama.cpp and the model running. Check generated chemistry before relying on it.'
+    : 'AI and document extraction need the local server. Open the project README for setup. Bank practice, text notes and manual decks work here.'
+  function notify(t, hold = false) {
+    clearTimeout(noticeTimer)
+    $('notice').textContent = t
+    if (!hold) noticeTimer = setTimeout(() => notify('', true), 7000)
+  }
+  function assert(
+    ok,
+    msg = 'The model returned incomplete data. Try a smaller session.',
+  ) {
+    if (!ok) throw Error(msg)
+  }
+  const b64 = (bytes) => {
+    let s = ''
+    for (let i = 0; i < bytes.length; i += 8192)
+      s += String.fromCharCode(...bytes.slice(i, i + 8192))
+    return btoa(s)
+  }
+  const bytes = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0)),
+    enc = new TextEncoder()
+  function save() {
+    const data = JSON.stringify(db),
+      name = profile,
+      k = key,
+      seed = salt
+    if (!name) {
+      try {
+        localStorage.setItem(guest, data)
+      } catch {
+        notify(
+          'Storage full or blocked. Changes are only in memory. Remove large files.',
+          true,
+        )
+      }
+      return
+    }
+    serial = serial
+      .then(async () => {
+        const iv = crypto.getRandomValues(new Uint8Array(12))
+        const raw = await crypto.subtle.encrypt(
+          { name: 'AES-GCM', iv },
+          k,
+          enc.encode(data),
+        )
+        localStorage.setItem(
+          prefix + name,
+          JSON.stringify([seed, b64(iv), b64(new Uint8Array(raw))]),
+        )
+      })
+      .catch(() =>
+        notify(
+          'Profile could not be saved. Check browser storage and remove large files.',
+          true,
+        ),
+      )
+    return serial
+  }
+  async function login(create) {
+    const name = val('user').toLowerCase(),
+      pass = $('pw').value
+    assert(
+      /^[a-z0-9_-]{2,30}$/.test(name) && pass.length >= 10,
+      'Use a short profile name with letters, numbers, - or _ and at least 10 password characters.',
+    )
+    const old = localStorage.getItem(prefix + name)
+    assert(
+      create ? !old : old,
+      create
+        ? 'That name is taken on this device.'
+        : 'No matching profile on this device.',
+    )
+    const [seed, iv, data] = old
+      ? JSON.parse(old)
+      : [b64(crypto.getRandomValues(new Uint8Array(16)))]
+    const material = await crypto.subtle.importKey(
+      'raw',
+      enc.encode(pass),
+      'PBKDF2',
+      false,
+      ['deriveKey'],
+    )
+    const k = await crypto.subtle.deriveKey(
+      {
+        name: 'PBKDF2',
+        salt: bytes(seed),
+        iterations: 600000,
+        hash: 'SHA-256',
+      },
+      material,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    )
+    try {
+      db = old
+        ? JSON.parse(
+            new TextDecoder().decode(
+              await crypto.subtle.decrypt(
+                { name: 'AES-GCM', iv: bytes(iv) },
+                k,
+                bytes(data),
+              ),
+            ),
+          )
+        : fresh()
+    } catch {
+      throw Error('Incorrect password or damaged profile.')
+    }
+    profile = name
+    key = k
+    salt = seed
+    await save()
+    studio('Library')
+  }
+  function profileView() {
+    return (
+      h('Study profile') +
+      para(
+        'This browser keeps guest work in plain storage. A password protects a separate local profile. Clearing site data deletes your work. There is no password reset or cloud copy.',
+      ) +
+      (profile
+        ? box('Unlocked as ' + E(profile)) + btn('Lock profile', 'exit(false)')
+        : input(
+            'user',
+            'Local profile name',
+            '',
+            'text',
+            'autocomplete="username"',
+          ) +
+          input(
+            'pw',
+            'Password',
+            '',
+            'password',
+            'autocomplete="current-password"',
+          ) +
+          actions(
+            btn('Unlock', 'login(false)', 'primary'),
+            btn('Create empty profile', 'login(true)'),
+          )) +
+      '<h2>Privacy</h2>' +
+      para(
+        'Use a nickname. Remove names and school IDs before uploading. AI requests include selected notes, topic and recent conversation or question data. This version sends them only to your local server. Lock your profile before leaving a shared device.',
+      ) +
+      btn(
+        profile ? 'Delete this profile' : 'Clear guest work',
+        'exit(true)',
+        'plain danger',
+      )
+    )
+  }
+  async function exit(remove) {
+    if (remove && !confirm('Permanently erase this workspace?')) return
+    await serial
+    if (remove) localStorage.removeItem(profile ? prefix + profile : guest)
+    profile = ''
+    key = salt = undefined
+    db = JSON.parse(localStorage.getItem(guest)) || fresh()
+    deck = undefined
+    queue = []
+    studio('Library')
+  }
+  function studio(p = 'Library') {
+    page = p
+    active = null
+    editing = -1
+    flip = false
+    queue = []
+    deck = null
+    showView('studio')
+    $('tabs').innerHTML = tabs
+      .map((t) => btn(t, `go('${t}')`, t === p ? 'here' : ''))
+      .join('')
+    desk.innerHTML = {
+      Library: library,
+      Create: () => builder(false),
+      Ask: () => builder(true),
+      Notes: notes,
+      Cards: cards,
+      Lab: () => ChemLab.html(),
+      Profile: profileView,
+    }[p]()
+    if (p === 'Create') mode()
+    if (p === 'Lab') ChemLab.draw()
+  }
+  window.studio = studio
+  const folder = () =>
+    input(
+      'folder',
+      'Collection',
+      db.folder,
+      'text',
+      'maxlength="60" list="folders"',
+    ) +
+    '<datalist id="folders">' +
+    [
+      ...new Set(
+        [...db.notes, ...db.sessions, ...db.decks].map((n) => n.folder),
+      ),
+    ]
+      .map((f) => '<option>' + E(f) + '</option>')
+      .join('') +
+    '</datalist>'
+  const scope = () => (db.folder = val('folder') || 'Chemistry')
+  const row = (t) => '<div class="strip">' + t + '</div>'
+  const total = (s) => s.items.reduce((n, q) => n + q.marks, 0),
+    score = (s) => s.items.reduce((n, q) => n + (q.score || 0), 0)
+  const stat = (s) =>
+    s.items?.length
+      ? s.done
+        ? score(s) + ' / ' + total(s) + ' marks'
+        : s.items.filter((q) => q.lock).length +
+          ' / ' +
+          s.items.length +
+          ' answered'
+      : ''
+  function library(filter = '') {
+    const groups = new Map(),
+      review = [],
+      stars = []
+    let list = ''
+    db.sessions.forEach((s, i) => {
+      if (!s.done && s.end && s.end <= Date.now()) {
+        s.items.forEach((q) => {
+          if (!q.lock) mark(q)
+        })
+        s.done = true
+        s.end = null
+        save()
+      }
+      if (filter && s.folder !== filter) return
+      for (const q of s.items || []) {
+        if (q.star) stars.push([i, q])
+        if (q.score == null) continue
+        const topic = q.concept || s.topic
+        let a = groups.get(topic) || [0, 0, new Set()]
+        a[1]++
+        if (q.score === q.marks) a[0]++
+        else {
+          review.push([i, q])
+          a[2].add(q.q)
+        }
+        groups.set(topic, a)
+      }
+      list += row(
+        '<strong>' +
+          E(s.topic) +
+          '</strong>' +
+          hint(
+            [
+              s.kind,
+              s.folder,
+              s.difficulty,
+              stat(s),
+              new Date(s.date).toLocaleDateString('en-AU'),
+            ]
+              .filter(Boolean)
+              .join(' · '),
+          ) +
+          actions(
+            btn('Open', `open(${i})`),
+            btn('Delete', `remove('sessions',${i})`),
+          ),
+      )
+    })
+    const folders = [
+      ...new Set(
+        [...db.notes, ...db.sessions, ...db.decks].map((n) => n.folder),
+      ),
+    ]
+    const ordered = [...groups].sort(
+      ([, a], [, b]) => a[0] / a[1] - b[0] / b[1],
+    )
+    const summary = ordered
+      .map(([k, [right, n, m]]) =>
+        row(
+          '<b>' +
+            E(k) +
+            '</b> · ' +
+            right +
+            '/' +
+            n +
+            ' fully correct' +
+            (n - right > m.size ? ' · repeated errors' : '') +
+            `<progress max="${n}" value="${right}"></progress>`,
+        ),
+      )
+      .join('')
+    const details = (label, qs) =>
+      `<details><summary>${label} (${qs.length})</summary>` +
+      qs
+        .map(([i, q]) => row(para(q.q) + btn('Review session', `open(${i})`)))
+        .join('') +
+      '</details>'
+    return (
+      h('My study') +
+      hint((profile || 'Guest') + ' · Saved in this browser') +
+      actions(
+        btn('New session', "go('Create')", 'primary'),
+        btn('Add notes', "go('Notes')"),
+        btn('Review cards', "go('Cards')"),
+      ) +
+      (folders.length
+        ? select(
+            'filter',
+            'Show collection',
+            ['All collections', ...folders],
+            filter,
+          ).replace(
+            '<select',
+            '<select onchange="S.filter(this.selectedIndex?this.value:\'\')"',
+          )
+        : '') +
+      (ordered.length
+        ? box(
+            ordered[0][1][0] < ordered[0][1][1]
+              ? 'Revisit ' +
+                  E(ordered[0][0]) +
+                  ' with another example. ' +
+                  btn('Retry missed questions', 'retryAll()')
+              : 'All marked answers earned full marks. Try a more challenging session.',
+          ) +
+          '<details><summary>Accuracy by concept</summary>' +
+          summary +
+          '</details>'
+        : hint('Answer a question to start tracking accuracy.')) +
+      details('Bookmarks', stars) +
+      details('Missed questions', review) +
+      '<h2>Notes and decks</h2>' +
+      ([
+        ...db.notes.map((n, i) => [n, 'note', i]),
+        ...db.decks.map((d, i) => [d, 'deck', i]),
+      ]
+        .filter(([n]) => !filter || filter === n.folder)
+        .map(([n, t, i]) =>
+          row(btn(n.name, `jump('${t}',${i})`) + ' ' + E(n.folder) + ' · ' + t),
+        )
+        .join('') || hint('Add class notes or make a flashcard deck.')) +
+      '<h2>Study history</h2>' +
+      (list ||
+        hint('Your conversations, lessons and practice will appear here.'))
+    )
+  }
+  function remove(type, i) {
+    if (
+      confirm('Delete this item? Existing sessions can still contain excerpts.')
+    ) {
+      db[type].splice(i, 1)
+      save()
+      studio(page)
+    }
+  }
+  async function post(url, data) {
+    assert(
+      local,
+      'Start the local server and open http://127.0.0.1:8765 first. See README.',
+    )
+    let res
+    try {
+      res = await fetch('/' + url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+        signal: AbortSignal.timeout(250000),
+      })
+    } catch {
+      throw Error(
+        'Local server unavailable or timed out. Check the terminal and retry.',
+      )
+    }
+    const out = await res.json()
+    assert(res.ok, out.error || 'Local request rejected.')
+    return out
+  }
+  function notes() {
+    return (
+      h('Study notes') +
+      hint(setup) +
+      folder() +
+      input('title', 'Note title', '', 'text', 'maxlength="100"') +
+      area(
+        'paste',
+        'Paste notes or enter a definition per line using term = meaning',
+      ) +
+      btn('Save note', 'note()', 'primary') +
+      '<h2>Import files</h2>' +
+      hint(
+        'Up to five files at once. TXT and images work in your browser. PDF, DOCX and PPTX need the local server. 4 MB per file, 80,000 characters per document. Photos are resized before saving.',
+      ) +
+      '<input id="files" type="file" multiple accept=".txt,.md,.pdf,.docx,.pptx,image/jpeg,image/png,image/webp">' +
+      btn('Import selected files', 'upload()') +
+      db.notes
+        .map(
+          (n, i) =>
+            `<details id="note${i}" class="strip"><summary>${E(n.name)} · ${E(n.folder)}</summary>` +
+            (n.image
+              ? `<img alt="Uploaded page" src="data:image/jpeg;base64,${n.image}">`
+              : area('edit' + i, 'Check extracted text', n.text)) +
+            input('move' + i, 'Collection', n.folder) +
+            actions(
+              btn('Save changes', `editNote(${i})`),
+              btn('Study this', `fromNote(${i})`),
+              btn('Delete', `remove('notes',${i})`),
+            ) +
+            '</details>',
+        )
+        .join('')
+    )
+  }
+  function note() {
+    assert(val('paste'), 'Enter some notes first.')
+    db.notes.unshift({
+      name: val('title') || 'Untitled note',
+      folder: scope(),
+      text: val('paste'),
+    })
+    save()
+    studio('Notes')
+  }
+  function editNote(i) {
+    const n = db.notes[i]
+    if (!n.image) n.text = val('edit' + i)
+    n.folder = val('move' + i) || 'Chemistry'
+    save()
+    studio('Notes')
+  }
+  async function photo(f) {
+    assert(
+      f.size <= 4e6 && /^image\/(jpeg|png|webp)$/.test(f.type),
+      'Choose a PNG, JPEG or WebP under 4 MB.',
+    )
+    const bitmap = await createImageBitmap(f),
+      c = document.createElement('canvas'),
+      scale = Math.min(1, 1350 / Math.max(bitmap.width, bitmap.height))
+    c.width = Math.max(1, bitmap.width * scale)
+    c.height = Math.max(1, bitmap.height * scale)
+    const ctx = c.getContext('2d')
+    ctx.fillStyle = 'white'
+    ctx.fillRect(0, 0, c.width, c.height)
+    ctx.drawImage(bitmap, 0, 0, c.width, c.height)
+    bitmap.close()
+    return c.toDataURL('image/jpeg', 0.82).split(',')[1]
+  }
+  async function upload() {
+    const files = [...$('files').files],
+      added = []
+    assert(files.length && files.length <= 5, 'Select one to five files.')
+    for (const f of files) {
+      assert(
+        f.size > 0 && f.size <= 4e6,
+        'Each file must be nonempty and under 4 MB.',
+      )
+      const n = { folder: scope(), name: f.name }
+      if (f.type.startsWith('image/')) n.image = await photo(f)
+      else {
+        n.text = /\.(txt|md)$/i.test(f.name)
+          ? await f.text()
+          : (
+              await post('extract', {
+                file: b64(new Uint8Array(await f.arrayBuffer())),
+              })
+            ).text
+        assert(
+          n.text.trim() && n.text.length <= 80000,
+          'Check the text length. Limit 80,000 characters.',
+        )
+      }
+      added.push(n)
+    }
+    db.notes.unshift(...added)
+    save()
+    studio('Notes')
+  }
+  function sources() {
+    return db.notes.length
+      ? '<details open><summary>Use my notes</summary>' +
+          db.notes
+            .map((n, i) => check('src' + i, n.folder + ' · ' + n.name))
+            .join('') +
+          '</details>'
+      : ''
+  }
+  function selected() {
+    return db.notes.filter((n, i) => $('src' + i)?.checked)
+  }
+  function builder(ask) {
+    return (
+      h(ask ? 'Ask Stoichio' : 'New study session') +
+      hint(setup) +
+      (ask
+        ? area('topic', 'What are you working on?') +
+          input(
+            'pic',
+            'Optional question photo',
+            '',
+            'file',
+            'accept="image/jpeg,image/png,image/webp"',
+          )
+        : select('kind', 'Activity', [
+            'Quiz',
+            'Worksheet',
+            'Exam',
+            'Learn',
+            'Cards',
+            'Guide',
+          ]).replace('<select', '<select onchange="S.mode()"') +
+          input(
+            'topic',
+            'Topic and subtopics',
+            '',
+            'text',
+            'placeholder="e.g. Metallic bonding and conductivity" maxlength="220"',
+          ) +
+          select('engine', 'Question source', [
+            'Offline bank',
+            'Local AI',
+          ]).replace('<select', '<select onchange="S.mode(true)"') +
+          '<div id="options"></div>') +
+      '<div class="fields">' +
+      select('level', 'Curriculum for AI', levels, db.level) +
+      folder() +
+      '</div>' +
+      sources() +
+      actions(
+        btn(
+          ask ? 'Send question' : 'Start session',
+          `start(${ask})`,
+          'primary',
+        ),
+      ) +
+      '<div id="example"></div>'
+    )
+  }
+  function mode(keep = false) {
+    const k = val('kind'),
+      exam = k === 'Exam',
+      only = ['Cards', 'Guide'].includes(k)
+    if (!keep) $('engine').selectedIndex = only || (k === 'Learn' && local) ? 1 : 0
+    $('engine').disabled = only
+    const ai = val('engine') === 'Local AI'
+    $('level').parentElement.hidden = !ai
+    $('level').parentElement.style.display = ai ? 'block' : 'none'
+    $('options').innerHTML =
+      (ai
+        ? ''
+        : hint(
+            'Broad topic match, multiple choice only. The bank stops at the number of distinct prompts available.',
+          )) +
+      '<div class="fields">' +
+      (k === 'Guide'
+        ? ''
+        : input(
+            'count',
+            k === 'Learn' ? 'Lesson steps' : 'Number of items',
+            k === 'Learn' ? 3 : 5,
+            'number',
+            'min="1" max="50"',
+          )) +
+      (ai
+        ? select('difficulty', 'Difficulty', [
+            'Foundation',
+            'Intermediate',
+            'Challenge',
+            'Progressive',
+          ])
+        : '') +
+      (!only && k !== 'Learn'
+        ? (ai ? select('format', 'Format', formats) : '') +
+          input(
+            'minutes',
+            'Minutes (0 for untimed)',
+            exam ? 45 : 0,
+            'number',
+            'min="0" max="240"',
+          )
+        : '') +
+      '</div>' +
+      (!only && !exam && k !== 'Learn'
+        ? (ai ? check('hints', 'Allow hints', true) : '') +
+          check('instant', 'Feedback after each question', k === 'Quiz')
+        : '')
+    $('example').innerHTML = ai
+      ? ''
+      : hint(
+          'Try viscosity, electrolysis, organic chemistry, bonding or stoichiometry.',
+        )
+  }
+  function context(s) {
+    const ns = s.sources
+      .map((id) => db.notes.find((n) => n.id === id))
+      .filter(Boolean)
+    assert(
+      ns.length === s.sources.length,
+      'A linked note was deleted. Start a new session with the remaining notes.',
+    )
+    const notes = ns.map((n) => ({
+        file: n.name,
+        text: n.text || 'See image',
+      })),
+      images = ns.map((n) => n.image).filter(Boolean)
+    assert(
+      JSON.stringify(notes).length <= 12000 && images.length <= 2,
+      'Select smaller excerpts (12,000 characters combined) and up to two images.',
+    )
+    return {
+      topic: s.topic,
+      level: s.level,
+      difficulty: s.difficulty,
+      format: s.format,
+      notes,
+      images,
+    }
+  }
+  function add(s) {
+    db.sessions.unshift(s)
+    save()
+    open(0)
+  }
+  function base(kind, topic) {
+    return {
+      kind,
+      topic,
+      folder: db.folder,
+      level: db.level,
+      date: Date.now(),
+      sources: [],
+      items: [],
+      pos: 0,
+    }
+  }
+  function clean(q) {
+    return q.q
+      .toLowerCase()
+      .replace(/[\d.]+/g, '#')
+      .replace(/\s+/g, ' ')
+      .trim()
+  }
+  const explain = {
+    viscosity: [
+      'Viscosity measures how strongly a fluid resists layers sliding past one another. Think of dragging a spoon through honey and then water.',
+      'For a Newtonian fluid, shear stress = dynamic viscosity × shear rate. A viscosity of 2 Pa·s at 3 s⁻¹ gives 6 Pa.',
+      'Density measures mass per volume. Two liquids with equal density can pour at different rates.',
+    ],
+    electrolysis: [
+      'An external supply drives a reaction. Electrons travel through wires and mobile ions carry charge in the electrolyte.',
+      'At the cathode a cation can accept electrons. Cu²⁺ + 2e⁻ → Cu illustrates reduction.',
+      'The names anode and cathode tell you the process. Oxidation always occurs at the anode.',
+    ],
+    organic: [
+      'A functional group often controls a molecule’s reactions. An alkene contains a carbon–carbon double bond.',
+      'Ethene adds hydrogen across C=C to form ethane. Each carbon gains one hydrogen.',
+      'A molecular formula may represent several structures. Draw the bonds before deciding which family a compound belongs to.',
+    ],
+    separation: [
+      'Pick a physical property that differs between the substances. Filtration separates an insoluble solid from a fluid.',
+      'A spot travels 3 cm while the solvent front travels 6 cm. Its Rf is 3 ÷ 6 = 0.50.',
+      'Chromatography depends on how strongly each substance interacts with both phases. Rf values depend on conditions.',
+    ],
+    metal: [
+      'A metal has a lattice of positive ion cores. Outer electrons are delocalised across the structure. Their attraction holds the metal together.',
+      'In the simple model, a magnesium atom contributes two outer electrons. The Mg²⁺ core and two electrons together are neutral.',
+      'When copper bends, layers can move while attraction to the electron cloud persists. In a wire the electrons drift, while the cores remain near lattice sites.',
+    ],
+  }
+  function offlineLesson(s) {
+    const k = getTopicKey(s.topic),
+      l = LESSONS[k],
+      notes = explain[k] || (l ? [l.intro, ...l.notes, l.worked] : null)
+    assert(
+      notes,
+      'Choose Local AI for this topic or try the offline quiz instead.',
+    )
+    const pool = bank(s.topic)
+    s.items.forEach((q, i) => {
+      const similar =
+        pool.find((x) => x.q !== q.q && !s.items.some((y) => y.q === x.q)) ||
+        pool.find((x) => x.q !== q.q)
+      q.lesson = notes[i % notes.length]
+      q.alternative = q.why + ' ' + notes[(i + 1) % notes.length]
+      q.summary = notes[i % notes.length]
+      q.next =
+        {
+          metal: 'Ionic bonding',
+          viscosity: 'Intermolecular forces',
+          electrolysis: 'Redox',
+          organic: 'Isomerism',
+          separation: 'Solubility',
+          bonds: 'Metallic bonding',
+          stoich: 'Limiting reagents',
+        }[k] || 'Apply the idea in a calculation'
+      if (similar) q.follow = { ...similar }
+    })
+  }
+  function bank(topic) {
+    const k = getTopicKey(topic)
+    assert(
+      k,
+      'No offline match. Try a broader chemistry topic or select Local AI.',
+    )
+    const pool = [
+      ...getStudyQuestionPool(k),
+      ...(LESSONS[k]?.questions || []).map(([q, a, b, c, d, explanation]) => ({
+        q,
+        options: [a, b, c, d],
+        a: 0,
+        explanation,
+      })),
+    ]
+    const seen = new Set()
+    return shuffleArray(pool)
+      .filter((q) => {
+        if (seen.has(clean(q)) || new Set(q.options).size !== 4) return false
+        seen.add(clean(q))
+        return true
+      })
+      .map((q) => ({
+        q: q.q,
+        concept: LESSONS[k]?.title || k,
+        answer: q.options[q.a],
+        correct: [q.options[q.a]],
+        options: shuffleArray([...q.options]),
+        why: q.explanation,
+        marks: 1,
+      }))
+  }
+  function validate(q, kind, format) {
+    const str = (x) => typeof x === 'string' && x.trim()
+    assert(str(q?.q) && str(q.answer))
+    if (kind === 'Cards') return
+    assert(
+      str(q.why) &&
+        Number.isInteger(q.marks) &&
+        q.marks > 0 &&
+        q.marks <= 30 &&
+        Array.isArray(q.options) &&
+        Array.isArray(q.correct),
+    )
+    if (
+      kind === 'Learn' ||
+      ['Multiple choice', 'Multiple selection', 'True or false'].includes(
+        format,
+      )
+    )
+      assert(q.options.length >= 2)
+    if (q.options.length)
+      assert(
+        q.options.every(str) &&
+          new Set(q.options).size === q.options.length &&
+          q.correct.length > 0 &&
+          q.correct.length < q.options.length &&
+          q.correct.every((a) => q.options.includes(a)),
+      )
+    if (format === 'Multiple selection') assert(q.correct.length > 1)
+    if (format === 'Graph analysis') assert(ChemLab.graph(q.graph))
+    if (kind === 'Learn') {
+      assert(
+        str(q.lesson) && str(q.alternative) && str(q.summary) && str(q.next),
+      )
+      validate(q.follow, 'Quiz', 'Multiple choice')
+    }
+  }
+  async function generate(s, n) {
+    const items = [],
+      seen = new Set(s.items.map(clean))
+    while (items.length < n) {
+      const count = Math.min(s.kind === 'Learn' ? 2 : 5, n - items.length)
+      notify(
+        'Creating items ' +
+          (items.length + 1) +
+          '–' +
+          (items.length + count) +
+          ' of ' +
+          n +
+          '…',
+        true,
+      )
+      const out = await post('ai', {
+        ...context(s),
+        task: s.kind,
+        count,
+        offset: s.items.length + items.length,
+        avoid: [...s.items, ...items].map((q) => q.q.slice(0, 100)),
+      })
+      assert(Array.isArray(out.items) && out.items.length === count)
+      for (const q of out.items) {
+        validate(q, s.kind, s.format)
+        assert(
+          !seen.has(clean(q)),
+          'A repeated question came back. Try a more specific topic or a smaller set.',
+        )
+        seen.add(clean(q))
+        items.push(sanitise(q))
+      }
+    }
+    return items
+  }
+  function sanitise(q) {
+    const {
+      q: prompt,
+      answer,
+      why,
+      hint,
+      marks,
+      rubric,
+      concept,
+      lesson,
+      alternative,
+      summary,
+      next,
+      graph,
+      options,
+      correct,
+    } = q
+    return {
+      q: prompt,
+      answer,
+      why,
+      hint,
+      marks,
+      rubric,
+      concept,
+      lesson,
+      alternative,
+      summary,
+      next,
+      graph,
+      options,
+      correct,
+      follow:
+        lesson && q.follow ? sanitise({ ...q.follow, lesson: null }) : null,
+    }
+  }
+  async function start(ask) {
+    const ns = selected(),
+      k = ask ? 'Ask' : val('kind'),
+      topic =
+        val('topic') ||
+        ns.map((n) => n.name).join(', ') ||
+        (ask && $('pic').files.length ? 'Explain this photograph' : '')
+    assert(topic, 'Enter a topic, attach a photo or select notes.')
+    db.level = val('level')
+    scope()
+    const s = base(k, topic.slice(0, 220))
+    s.sources = ns.map((n) => (n.id ??= crypto.randomUUID()))
+    s.ai = ask || val('engine') === 'Local AI'
+    if (ask) {
+      s.chat = []
+      await converse(s, topic, $('pic').files[0])
+      add(s)
+      return
+    }
+    const count = $('count') ? +val('count') : 1
+    assert(
+      Number.isInteger(count) && count >= 1 && count <= 50,
+      'Choose 1 to 50 items.',
+    )
+    s.difficulty = $('difficulty')?.value
+    s.format = $('format')?.value
+    s.minutes = Number($('minutes')?.value || 0)
+    assert(
+      Number.isInteger(s.minutes) &&
+        s.minutes >= 0 &&
+        s.minutes <= 240 &&
+        (k !== 'Exam' || s.minutes > 0),
+      'Choose up to 240 whole minutes. Exams must be timed.',
+    )
+    s.instant = k === 'Learn' || $('instant')?.checked
+    s.hints = k === 'Learn' || $('hints')?.checked
+    if (k === 'Guide') {
+      const out = await post('ai', { ...context(s), task: k })
+      assert(typeof out.text === 'string' && out.text.trim())
+      s.text = out.text
+      add(s)
+      return
+    }
+    if (!s.ai) {
+      assert(
+        !ns.length,
+        'Choose Local AI to use your own notes, or deselect them for bank practice.',
+      )
+      s.items = bank(topic).slice(0, count)
+      assert(s.items.length, 'No questions in this bank yet.')
+      if (k === 'Learn') offlineLesson(s)
+    } else s.items = await generate(s, count)
+    if (k === 'Cards') {
+      newDeck(topic, s.items)
+      return
+    }
+    if (s.minutes) s.end = Date.now() + 60000 * s.minutes
+    add(s)
+  }
+  async function converse(s, message, file) {
+    assert(
+      message && message.length < 4000,
+      'Enter a question under 4,000 characters.',
+    )
+    const ctx = context(s),
+      image = file ? await photo(file) : null
+    const last = image || s.chat.findLast((x) => x.image)?.image
+    if (last) ctx.images.push(last)
+    assert(ctx.images.length <= 2, 'Use up to two photos including notes.')
+    const history = s.chat
+      .slice(-8)
+      .map(({ role, text }) => ({ role, text: text.slice(0, 800) }))
+    const out = await post('ai', { ...ctx, task: 'Ask', history, message })
+    assert(typeof out.text === 'string' && out.text.trim())
+    let check = ''
+    if (!/hint|don.t tell/i.test(message)) {
+      try {
+        if (out.formula)
+          check +=
+            'Molar mass calculator · ' +
+            out.formula +
+            ' = ' +
+            analyze(out.formula).mass.toFixed(3) +
+            ' g/mol'
+        if (out.equation)
+          check += '\nAtom balance · ' + balance(out.equation).balanced
+      } catch {
+        check += '\nThe calculator could not verify this notation.'
+      }
+    }
+    s.chat.push(
+      { role: 'You', text: message, image },
+      { role: 'Stoichio · AI', text: out.text, graph: out.graph, check },
+    )
+  }
+  function chat(s) {
+    return (
+      s.chat
+        .map((m) =>
+          row(
+            '<b>' +
+              m.role +
+              '</b>' +
+              para(m.text) +
+              (m.image
+                ? `<img src="data:image/jpeg;base64,${m.image}" alt="Question">`
+                : '') +
+              ChemLab.graph(m.graph) +
+              (m.check ? box(para(m.check)) : ' '),
+          ),
+        )
+        .join('') +
+      area('reply', 'Follow-up question') +
+      input(
+        'pic',
+        'Add a photo',
+        '',
+        'file',
+        'accept="image/jpeg,image/png,image/webp"',
+      ) +
+      actions(
+        btn('Send', 'reply()', 'primary'),
+        ...[
+          'Hint only',
+          'Explain more simply',
+          'Show the steps',
+          'Go deeper',
+          'Give me a practice question',
+        ].map((t, i) => btn(t, 'reply(' + i + ')')),
+      )
+    )
+  }
+  async function reply(i) {
+    const text =
+      [
+        'Give me a hint only. Do not reveal the answer.',
+        'Explain it more simply.',
+        'Show a worked solution step by step.',
+        'Explain at a more advanced level.',
+        'Give me another practice question and wait for my attempt.',
+      ][i] || val('reply')
+    await converse(active, text, $('pic').files[0])
+    save()
+    render()
+    $('reply').scrollIntoView({ block: 'center' })
+  }
+  function open(i) {
+    active = db.sessions[i]
+    if (active.end && active.end <= Date.now() && !active.done) finish()
+    else render()
+  }
+  function render() {
+    const s = active
+    desk.innerHTML =
+      h(s.kind === 'Ask' ? 'Ask Stoichio' : s.topic) +
+      hint(
+        [s.kind, s.ai ? s.level : 'Bank practice', s.difficulty, s.folder]
+          .filter(Boolean)
+          .join(' · '),
+      ) +
+      (s.kind === 'Ask'
+        ? chat(s)
+        : s.text
+          ? para(s.text)
+          : s.done
+            ? report(s)
+            : question(s)) +
+      actions(btn('Back to library', "go('Library')"))
+    window.scrollTo(0, 0)
+  }
+  const qnow = () => active.items[active.pos]
+  function printers() {
+    return actions(
+      btn('Print / save PDF', 'print(false)'),
+      btn('Answer booklet', 'print(true)'),
+      active.kind === 'Learn' ||
+        active.kind === 'Practice' ||
+        active.topic === 'Mixed revision'
+        ? ''
+        : btn('Add questions', 'more()'),
+    )
+  }
+  function promptHTML(q) {
+    return para(q.q) + ChemLab.graph(q.graph)
+  }
+  function solution(q) {
+    return (
+      '<b>Answer</b>' +
+      para(q.answer || q.correct?.join(', ')) +
+      para(q.why || '') +
+      (q.rubric ? hint(q.rubric) : '') +
+      (q.feedback ? box(para('Indicative AI feedback · ' + q.feedback)) : '')
+    )
+  }
+  function question(s) {
+    const q = qnow(),
+      locked = q.lock,
+      learn = s.kind === 'Learn'
+    return (
+      (s.kind === 'Worksheet' ? printers() : '') +
+      `<div class="strip">Question ${s.pos + 1} of ${s.items.length} · ${q.marks} mark${q.marks === 1 ? '' : 's'} <b id="clock"></b><progress value="${s.pos + 1}" max="${s.items.length}"></progress></div>` +
+      (q.lesson ? box(para(q.lesson)) : '') +
+      row(
+        promptHTML(q) +
+          (q.options?.length
+            ? q.options
+                .map(
+                  (a, i) =>
+                    `<label class="choice"><input type="${q.correct.length > 1 ? 'checkbox' : 'radio'}" name="pick" value="${i}" ${q.draft?.includes(a) ? 'checked' : ''} ${locked ? 'disabled' : ''} onchange="S.draft()"> ${E(a)}</label>`,
+                )
+                .join('')
+            : area('written', 'Your answer and working', q.draft).replace(
+                '<textarea',
+                '<textarea oninput="S.draft()" ' + (locked ? 'disabled' : ''),
+              )),
+      ) +
+      actions(
+        btn(q.star ? 'Remove bookmark' : 'Bookmark', 'star()'),
+        s.hints && q.hint
+          ? `<details><summary>Hint</summary>${para(q.hint)}</details>`
+          : '',
+      ) +
+      (locked && s.instant
+        ? box(
+            result(q) +
+              (learn && q.score !== q.marks ? para(q.alternative || '') : '') +
+              solution(q),
+          )
+        : '') +
+      actions(
+        !s.instant && s.pos ? btn('Previous', 'move(-1)') : '',
+        s.instant && !locked
+          ? btn('Check answer', 'submit()', 'primary')
+          : s.pos + 1 < s.items.length
+            ? btn('Next question', 'move(1)', 'primary')
+            : btn('Finish', 'finish()', 'primary'),
+        !s.instant && s.pos + 1 < s.items.length
+          ? btn('Submit early', 'early()')
+          : '',
+      )
+    )
+  }
+  function draft() {
+    const q = qnow()
+    if (q.lock) return
+    q.draft = $('written')
+      ? $('written').value
+      : [...desk.querySelectorAll('input[name=pick]:checked')].map(
+          (e) => q.options[+e.value],
+        )
+    save()
+  }
+  function mark(q) {
+    q.lock = true
+    if (!q.draft?.length) q.score = 0
+    else if (q.options?.length)
+      q.score =
+        q.correct.length === q.draft.length &&
+        q.correct.every((a) => q.draft.includes(a))
+          ? q.marks
+          : 0
+  }
+  function submit() {
+    const q = qnow()
+    assert(q.draft?.length, 'Try an answer first.')
+    mark(q)
+    if (
+      q.score === 0 &&
+      q.follow &&
+      !active.items.some((x) => x.q === q.follow.q)
+    )
+      active.items.splice(active.pos + 1, 0, {
+        ...q.follow,
+        lesson: q.alternative,
+      })
+    save()
+    render()
+  }
+  function finish() {
+    active.items.forEach((q) => {
+      if (!q.lock) mark(q)
+    })
+    active.done = true
+    active.end = null
+    save()
+    render()
+  }
+  function move(d) {
+    active.pos += d
+    save()
+    render()
+  }
+  function early() {
+    if (confirm('Submit now? Unanswered questions earn zero.')) finish()
+  }
+  function star(i = active.pos) {
+    let q = active.items[i]
+    q.star = !q.star
+    save()
+    const y = scrollY
+    render()
+    scrollTo(0, y)
+  }
+  function result(q) {
+    return q.score == null
+      ? 'Awaiting marking'
+      : q.score + '/' + q.marks + ' marks'
+  }
+  function report(s) {
+    const pending = s.items.filter((q) => q.score == null),
+      miss = s.items.filter((q) => q.score < q.marks)
+    return (
+      box(
+        '<b>' +
+          (pending.length
+            ? pending.length + ' written answers need marking'
+            : stat(s)) +
+          '</b>' +
+          hint(
+            'Written marks are indicative. Check them against the marking criteria.',
+          ) +
+          actions(
+            pending.length
+              ? btn('Request AI marking', 'grade()', 'primary')
+              : '',
+            miss.length ? btn('Retry missed questions', 'retry()') : '',
+          ) +
+          (miss.length
+            ? para(
+                'Review ' +
+                  [...new Set(miss.map((q) => q.concept || s.topic))].join(
+                    ', ',
+                  ),
+              )
+            : ''),
+      ) +
+      (s.kind === 'Learn'
+        ? s.items
+            .filter((q) => q.summary)
+            .map((q) => row(para(q.summary) + hint('Next topic · ' + q.next)))
+            .join('')
+        : '') +
+      printers() +
+      s.items
+        .map((q, i) =>
+          row(
+            '<h3>' +
+              (i + 1) +
+              ' · ' +
+              result(q) +
+              '</h3>' +
+              promptHTML(q) +
+              hint(
+                'Your answer · ' +
+                  (q.draft?.length ? String(q.draft) : 'Skipped'),
+              ) +
+              solution(q) +
+              (!q.options?.length && q.draft?.length
+                ? actions(
+                    input(
+                      'mark' + i,
+                      'Self-mark',
+                      q.score ?? 0,
+                      'number',
+                      `min="0" max="${q.marks}"`,
+                    ),
+                    btn('Save mark', `self(${i})`),
+                  )
+                : '') +
+              btn(q.star ? 'Remove bookmark' : 'Bookmark', `star(${i})`),
+          ),
+        )
+        .join('')
+    )
+  }
+  function self(i) {
+    const q = active.items[i],
+      n = +val('mark' + i)
+    assert(
+      Number.isInteger(n) && n >= 0 && n <= q.marks,
+      'Enter a mark within range.',
+    )
+    q.score = n
+    q.feedback = ''
+    save()
+    render()
+  }
+  async function grade() {
+    for (const q of active.items.filter((q) => q.score == null)) {
+      const r = await post('ai', {
+        task: 'Mark',
+        level: active.level,
+        question: q.q,
+        rubric: q.rubric,
+        answer: q.answer,
+        marks: q.marks,
+        response: q.draft,
+      })
+      assert(
+        Number.isInteger(r.score) &&
+          r.score >= 0 &&
+          r.score <= q.marks &&
+          typeof r.text === 'string',
+      )
+      q.score = r.score
+      q.feedback = r.text
+      save()
+      render()
+    }
+  }
+  function reset(q) {
+    const { score, lock, draft, star, feedback, ...rest } = q
+    return { ...rest, options: shuffleArray([...(q.options || [])]) }
+  }
+  function retry(all = false) {
+    const items = (
+      all
+        ? db.sessions.filter(
+            (s) => !$('filter')?.selectedIndex || s.folder === val('filter'),
+          )
+        : [active]
+    )
+      .flatMap((s) => s.items)
+      .filter((q) => q.score < q.marks)
+    const unique = [...new Map(items.map((q) => [q.q, reset(q)])).values()]
+    assert(unique.length, 'No marked errors yet.')
+    const s = all
+      ? base('Quiz', 'Mixed revision')
+      : {
+          ...active,
+          kind: 'Quiz',
+          pos: 0,
+          date: Date.now(),
+          end: null,
+          done: false,
+        }
+    add({ ...s, items: unique, instant: true, hints: true })
+  }
+  async function more() {
+    const s = active,
+      n = Math.min(5, 50 - s.items.length)
+    assert(n > 0, 'This set has reached 50 questions. Create a new session.')
+    const more = s.ai
+      ? await generate(s, n)
+      : bank(s.topic)
+          .filter((q) => !s.items.some((x) => clean(x) === clean(q)))
+          .slice(0, n)
+    assert(more.length, 'You have used all distinct prompts in this bank.')
+    if (s.done)
+      add({
+        ...s,
+        kind: 'Worksheet',
+        date: Date.now(),
+        done: false,
+        end: null,
+        pos: 0,
+        items: more,
+      })
+    else {
+      s.items.push(...more)
+      save()
+      render()
+    }
+  }
+  function print(answers) {
+    const s = active,
+      el = document.createElement('div')
+    el.id = 'paper'
+    el.innerHTML =
+      '<b>STOICHIO &nbsp; / &nbsp; ' +
+      (answers ? 'WORKED ANSWERS' : 'CHEMISTRY') +
+      '</b>' +
+      h(s.topic) +
+      hint(
+        (s.ai ? s.level + ' · ' : '') +
+          total(s) +
+          ' marks' +
+          (s.minutes ? ' · ' + s.minutes + ' minutes' : ''),
+      ) +
+      (answers
+        ? ''
+        : '<p>Name __________________________________ Date ______________</p>') +
+      s.items
+        .map(
+          (q, i) =>
+            '<article><b>' +
+            (i + 1) +
+            ' &nbsp; [' +
+            q.marks +
+            ']</b>' +
+            promptHTML(q) +
+            (answers
+              ? solution({ ...q, feedback: null })
+              : q.options?.length
+                ? q.options
+                    .map((a, j) => para(String.fromCharCode(65 + j) + '. ' + a))
+                    .join('')
+                : '<div class="line"></div>'.repeat(
+                    Math.min(12, 2 + q.marks * 2),
+                  )) +
+            '</article>',
+        )
+        .join('')
+    document.body.append(el)
+    document.body.classList.add('printing')
+    window.print()
+    el.remove()
+    document.body.classList.remove('printing')
+  }
+  setInterval(() => {
+    if (!active?.end || active.done) return
+    const seconds = Math.ceil((active.end - Date.now()) / 1000)
+    if (seconds <= 0) {
+      finish()
+      notify('Time is up. Your answers were submitted.')
+    } else if ($('clock'))
+      $('clock').textContent =
+        ' · ' +
+        Math.floor(seconds / 60) +
+        ':' +
+        String(seconds % 60).padStart(2, '0')
+  }, 500)
+  window.recordPractice = (k, a, value) => {
+    let s = base('Practice', LESSONS[k].title)
+    s.items = [
+      {
+        q: a[0],
+        answer: a[1],
+        options: a.slice(1, 5),
+        correct: [a[1]],
+        why: a[5],
+        draft: [value],
+        marks: 1,
+        score: +(value === a[1]),
+        lock: true,
+      },
+    ]
+    s.done = true
+    s.difficulty = a[6]
+    db.sessions.unshift(s)
+    save()
+  }
+  const due = (c) => !c.due || c.due <= Date.now()
+  function cards() {
+    return (
+      h('Flashcards') +
+      hint(
+        'Recall the answer before flipping. Your ratings determine when each card returns.',
+      ) +
+      db.decks
+        .map((d, i) =>
+          row(
+            '<b>' +
+              E(d.name) +
+              '</b> · ' +
+              E(d.folder) +
+              hint(
+                d.cards.filter(due).length +
+                  ' due · ' +
+                  d.cards.length +
+                  ' cards · ' +
+                  d.cards.reduce((a, c) => a + (c.reviews || 0), 0) +
+                  ' reviews',
+              ) +
+              actions(
+                btn('Open deck', `choose(${i})`),
+                btn('Delete', `remove('decks',${i})`),
+              ),
+          ),
+        )
+        .join('') +
+      '<h2>Make a deck</h2>' +
+      folder() +
+      input('deck', 'Deck name') +
+      sources() +
+      hint(
+        'Optional import from text notes. Use one term = definition per line.',
+      ) +
+      actions(
+        btn('Create deck', 'make()', 'primary'),
+        btn('Generate with AI', 'aiCards()'),
+      )
+    )
+  }
+  function newDeck(name, items) {
+    studio('Cards')
+    deck = {
+      name,
+      folder: db.folder,
+      cards: items.map((c) => ({ q: c.q, answer: c.answer })),
+    }
+    db.decks.unshift(deck)
+    save()
+    page = 'Cards'
+    choose(0)
+  }
+  function make() {
+    const list = selected()
+      .flatMap((n) => (n.text || '').split('\n'))
+      .map((l) => l.match(/^(.+?)\s+=\s+(.+)$/))
+      .filter(Boolean)
+      .map((m) => ({ q: m[1], answer: m[2] }))
+    assert(val('deck'), 'Name the deck first.')
+    scope()
+    newDeck(val('deck'), list)
+  }
+  function choose(i) {
+    deck = db.decks[i]
+    editing = -1
+    queue = []
+    flip = false
+    showDeck()
+  }
+  function showDeck() {
+    const c = queue[0],
+      d = deck.cards[editing]
+    desk.innerHTML =
+      h(deck.name) +
+      (c
+        ? hint(queue.length + ' left · ' + (flip ? 'Answer' : 'Question')) +
+          btn(flip ? c.answer : c.q, 'turn()', 'flip') +
+          (flip
+            ? actions(
+                ...['Again', 'Hard', 'Good', 'Easy'].map((t, i) =>
+                  btn(t, `rate(${i})`),
+                ),
+              )
+            : hint('Select the card to reveal the answer.')) +
+          btn('End review', 'review(-1)')
+        : actions(
+            btn('Review due', 'review(0)', 'primary'),
+            btn('Shuffle all', 'review(1)'),
+            btn('Difficult cards', 'review(2)'),
+          ) +
+          area('front', 'Front', d?.q) +
+          area('back', 'Back', d?.answer) +
+          btn(d ? 'Save changes' : 'Add card', 'addCard()', 'primary') +
+          deck.cards
+            .map((c, i) =>
+              row(
+                para(c.q) +
+                  hint(
+                    c.due
+                      ? 'Due ' +
+                          new Date(c.due).toLocaleString() +
+                          ' · ' +
+                          c.reviews +
+                          ' reviews'
+                      : 'New',
+                  ) +
+                  actions(
+                    btn('Edit', `edit(${i})`),
+                    btn('Delete', `drop(${i})`),
+                  ),
+              ),
+            )
+            .join('')) +
+      actions(btn('All decks', "go('Cards')"))
+  }
+  function addCard() {
+    assert(val('front') && val('back'), 'Fill in both sides.')
+    deck.cards[editing < 0 ? deck.cards.length : editing] = {
+      q: val('front'),
+      answer: val('back'),
+    }
+    editing = -1
+    save()
+    showDeck()
+  }
+  function review(i) {
+    queue =
+      i < 0
+        ? []
+        : deck.cards.filter((c) => (i === 0 ? due(c) : i === 1 || c.last < 2))
+    if (i === 1) shuffleArray(queue)
+    flip = false
+    showDeck()
+    if (!queue.length && i >= 0) notify('No cards in this group yet.')
+  }
+  function rate(i) {
+    const c = queue.shift()
+    c.reviews = (c.reviews || 0) + 1
+    c.last = i
+    c.ease = Math.max(1.3, (c.ease || 2.5) + [-0.2, -0.15, 0, 0.15][i])
+    c.days =
+      i === 0
+        ? 0
+        : i === 1
+          ? Math.max(1, Math.round((c.days || 0) * 1.2))
+          : c.days
+            ? Math.ceil(c.days * c.ease * (i === 3 ? 1.3 : 1))
+            : i === 3
+              ? 4
+              : 1
+    c.due = Date.now() + (c.days * 86400000 || 600000)
+    flip = false
+    save()
+    showDeck()
+  }
+  async function run(fn) {
+    if (busy) return
+    try {
+      notify('')
+      const result = fn()
+      if (result instanceof Promise) {
+        busy = true
+        document.querySelector('main').inert = true
+        document.querySelector('header').inert = true
+        if (!$('notice').textContent) notify('Working locally…', true)
+        await result
+        if (
+          $('notice').textContent === 'Working locally…' ||
+          $('notice').textContent.startsWith('Creating items')
+        )
+          notify('')
+      }
+    } catch (e) {
+      notify(e.message || 'Please try again.')
+    } finally {
+      busy = false
+      document.querySelector('main').inert = false
+      document.querySelector('header').inert = false
+    }
+  }
+  window.S = {
+    run,
+    go: studio,
+    filter: (f) => (desk.innerHTML = library(f)),
+    jump: (t, i) => {
+      studio(t === 'deck' ? 'Cards' : 'Notes')
+      if (t === 'deck') choose(i)
+      else {
+        $('note' + i).open = true
+        $('note' + i).scrollIntoView({ block: 'center' })
+      }
+    },
+    fromNote: (i) => {
+      db.folder = db.notes[i].folder
+      studio('Create')
+      $('src' + i).checked = true
+      $('engine').selectedIndex = 1
+      mode(true)
+    },
+    mode,
+    note,
+    editNote,
+    upload,
+    start,
+    reply,
+    open,
+    remove,
+    submit,
+    finish,
+    early,
+    draft,
+    move,
+    star,
+    grade,
+    self,
+    more,
+    retry,
+    retryAll: () => retry(true),
+    print,
+    login,
+    exit,
+    make,
+    choose,
+    review,
+    addCard,
+    turn: () => {
+      flip = !flip
+      showDeck()
+    },
+    rate,
+    edit: (i) => {
+      editing = i
+      showDeck()
+      $('front').focus()
+    },
+    drop: (i) => {
+      if (confirm('Remove card?')) {
+        deck.cards.splice(i, 1)
+        editing = -1
+        save()
+        showDeck()
+      }
+    },
+    aiCards: () => {
+      studio('Create')
+      $('kind').value = 'Cards'
+      mode()
+    },
+  }
+  showView('home')
+})()
