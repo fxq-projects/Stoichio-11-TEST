@@ -72,7 +72,78 @@
     para = (t) => '<p class="pre">' + E(t) + '</p>',
     hint = (t) => '<p class="muted">' + E(t) + '</p>',
     h = (t) => '<h1>' + E(t) + '</h1>'
-  const setup = local
+  const remote = location.origin === 'https://fxq-projects.github.io' &&
+    location.pathname.startsWith('/Stoichio-11-TEST/')
+  const endpoint = 'https://stoichio-ai.fxq-projects.workers.dev'
+  let verifiedConsent = false
+  let publicKey
+  async function requestJSON(url, options = {}) {
+    let r, data
+    try {
+      r = await fetch(endpoint + url, {
+        credentials: 'omit', referrerPolicy: 'no-referrer',
+        signal: AbortSignal.timeout(100000), ...options
+      })
+      data = await r.json()
+    } catch {
+      throw Error('Cannot reach Stoichio AI. Check your connection and the Worker deployment. Bank practice still works.')
+    }
+    assert(r.ok, data.error || 'The AI service is unavailable.')
+    return data
+  }
+  async function verification(){
+    if (!publicKey) publicKey = (await requestJSON('/config')).key
+    assert(publicKey, 'Missing verification site key.')
+    if(!window.turnstile) await new Promise((resolve,reject)=>{
+      const script = document.createElement('script')
+      const fail = () => {script.remove();reject(Error('Cloudflare verification could not load. Check your browser settings.'))}
+      const timer = setTimeout(fail,18000)
+      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
+      script.onload = () => { clearTimeout(timer);resolve() }
+      script.onerror = () => { clearTimeout(timer);fail() }
+      document.head.append(script)
+    })
+    return new Promise((resolve,reject)=>{
+      const dialog = document.createElement('dialog')
+      dialog.style.cssText = 'padding:18px;border:1px solid #a6c9bb;border-radius:8px;color:#174632;max-width:96vw'
+      dialog.innerHTML = '<b>Checking your request</b><div style="margin:14px 0"></div><button class="plain">Cancel</button>'
+      document.body.append(dialog)
+      dialog.showModal()
+      let id,done=false
+      function finish(token, msg) {
+        if(done)return
+        done=true
+        clearTimeout(timer)
+        if(id!=null)window.turnstile.remove(id)
+        dialog.close()
+        dialog.remove()
+        if(token) resolve(token)
+        else reject(Error(msg || 'Cloudflare verification failed. Please retry.'))
+      }
+      const timer=setTimeout(()=>finish(),100000)
+      dialog.oncancel=dialog.querySelector('button').onclick=()=>finish(null,'Request cancelled.')
+      try {
+        id=window.turnstile.render(dialog.querySelector('div'),{
+          sitekey:publicKey, action:'stoichio',size:'flexible',
+          callback:t=>finish(t),'error-callback':()=>finish(),'expired-callback':()=>finish()
+        })
+      } catch { finish() }
+    })
+  }
+  async function cloud(data){
+    assert(!data.images?.length, 'Hosted AI accepts text only. Deselect photos and paste the relevant text.')
+    assert(JSON.stringify(data).length<=25000,'Use shorter notes or a smaller set.')
+    if(!verifiedConsent){
+      assert(confirm('Use Cloudflare Workers AI for this visit? AI requests send your question, selected text notes, recent chat or answers for marking. Remove names and private information first. Cancel to keep using offline tools.'),'AI request cancelled.')
+      verifiedConsent=true
+    }
+    const token=await verification()
+    return requestJSON('/ai',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,data})})
+  }
+
+  const setup = remote
+    ? 'AI requests go to Cloudflare. Use text only and remove personal details. Check generated answers. Offline bank practice stays in this browser.'
+    : local
     ? 'Local server selected. AI needs llama.cpp and the model running. Check generated chemistry before relying on it.'
     : 'AI and document extraction need the local server. Open the project README for setup. Bank practice, text notes and manual decks work here.'
   function notify(t, hold = false) {
@@ -216,7 +287,7 @@
           )) +
       '<h2>Privacy</h2>' +
       para(
-        'Use a nickname. Remove names and school IDs before uploading. AI requests include selected notes, topic and recent conversation or question data. This version sends them only to your local server. Lock your profile before leaving a shared device.',
+        'Use a nickname. Remove names and school IDs before uploading. AI requests include selected notes, topic and recent conversation or question data. On GitHub Pages, AI requests go to Cloudflare after confirmation. Offline activities stay in the browser. The local server uses local inference. Lock your profile before leaving a shared device.',
       ) +
       btn(
         profile ? 'Delete this profile' : 'Clear guest work',
@@ -427,6 +498,8 @@
     }
   }
   async function post(url, data) {
+    if(remote && url==='ai') return cloud(data)
+    if(remote && url==='extract') throw Error('Paste text or import a TXT file here. Document extraction needs the local server.')
     assert(
       local,
       'Start the local server and open http://127.0.0.1:8765 first. See README.',
@@ -565,13 +638,13 @@
       hint(setup) +
       (ask
         ? area('topic', 'What are you working on?') +
-          input(
+          (remote ? '' : input(
             'pic',
             'Optional question photo',
             '',
             'file',
             'accept="image/jpeg,image/png,image/webp"',
-          )
+          ))
         : select('kind', 'Activity', [
             'Quiz',
             'Worksheet',
@@ -589,7 +662,7 @@
           ) +
           select('engine', 'Question source', [
             'Offline bank',
-            'Local AI',
+            'Stoichio AI',
           ]).replace('<select', '<select onchange="S.mode(true)"') +
           '<div id="options"></div>') +
       '<div class="fields">' +
@@ -611,9 +684,9 @@
     const k = val('kind'),
       exam = k === 'Exam',
       only = ['Cards', 'Guide'].includes(k)
-    if (!keep) $('engine').selectedIndex = only || (k === 'Learn' && local) ? 1 : 0
+    if (!keep) $('engine').selectedIndex = only || (k === 'Learn' && (local || remote)) ? 1 : 0
     $('engine').disabled = only
-    const ai = val('engine') === 'Local AI'
+    const ai = val('engine') === 'Stoichio AI'
     $('level').parentElement.hidden = !ai
     $('level').parentElement.style.display = ai ? 'block' : 'none'
     $('options').innerHTML =
@@ -744,7 +817,7 @@
       notes = explain[k] || (l ? [l.intro, ...l.notes, l.worked] : null)
     assert(
       notes,
-      'Choose Local AI for this topic or try the offline quiz instead.',
+      'Choose Stoichio AI for this topic or try the offline quiz instead.',
     )
     const pool = bank(s.topic)
     s.items.forEach((q, i) => {
@@ -771,7 +844,7 @@
     const k = getTopicKey(topic)
     assert(
       k,
-      'No offline match. Try a broader chemistry topic or select Local AI.',
+      'No offline match. Try a broader chemistry topic or select Stoichio AI.',
     )
     const pool = [
       ...getStudyQuestionPool(k),
@@ -912,16 +985,16 @@
       topic =
         val('topic') ||
         ns.map((n) => n.name).join(', ') ||
-        (ask && $('pic').files.length ? 'Explain this photograph' : '')
+        (ask && $('pic')?.files.length ? 'Explain this photograph' : '')
     assert(topic, 'Enter a topic, attach a photo or select notes.')
     db.level = val('level')
     scope()
     const s = base(k, topic.slice(0, 220))
     s.sources = ns.map((n) => (n.id ??= crypto.randomUUID()))
-    s.ai = ask || val('engine') === 'Local AI'
+    s.ai = ask || val('engine') === 'Stoichio AI'
     if (ask) {
       s.chat = []
-      await converse(s, topic, $('pic').files[0])
+      await converse(s, topic, $('pic')?.files[0])
       add(s)
       return
     }
@@ -952,7 +1025,7 @@
     if (!s.ai) {
       assert(
         !ns.length,
-        'Choose Local AI to use your own notes, or deselect them for bank practice.',
+        'Choose Stoichio AI to use your own notes, or deselect them for bank practice.',
       )
       s.items = bank(topic).slice(0, count)
       assert(s.items.length, 'No questions in this bank yet.')
@@ -1019,13 +1092,13 @@
         )
         .join('') +
       area('reply', 'Follow-up question') +
-      input(
+      (remote ? '' : input(
         'pic',
         'Add a photo',
         '',
         'file',
         'accept="image/jpeg,image/png,image/webp"',
-      ) +
+      )) +
       actions(
         btn('Send', 'reply()', 'primary'),
         ...[
@@ -1047,7 +1120,7 @@
         'Explain at a more advanced level.',
         'Give me another practice question and wait for my attempt.',
       ][i] || val('reply')
-    await converse(active, text, $('pic').files[0])
+    await converse(active, text, $('pic')?.files[0])
     save()
     render()
     $('reply').scrollIntoView({ block: 'center' })
@@ -1614,10 +1687,10 @@
         busy = true
         document.querySelector('main').inert = true
         document.querySelector('header').inert = true
-        if (!$('notice').textContent) notify('Working locally…', true)
+        if (!$('notice').textContent) notify('Working…', true)
         await result
         if (
-          $('notice').textContent === 'Working locally…' ||
+          $('notice').textContent === 'Working…' ||
           $('notice').textContent.startsWith('Creating items')
         )
           notify('')
