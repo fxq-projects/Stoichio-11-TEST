@@ -127,7 +127,8 @@
   const remote = location.origin === 'https://fxq-projects.github.io' &&
     location.pathname.startsWith('/Stoichio-11-TEST/')
   const endpoint = 'https://stoichio-ai.fxq-projects.workers.dev'
-  let verifiedConsent = false
+  let verifiedConsent = false, visitPass=''
+  try{verifiedConsent=sessionStorage.getItem('stoichio-consent-4')==='yes'}catch{}
   let publicKey
   async function requestJSON(url, options = {}) {
     let r, data
@@ -141,7 +142,8 @@
       if(controller.signal.aborted)throw cancelled()
       throw Error('Cannot reach Stoichio AI. Check your connection and the Worker deployment. Bank practice still works.')
     }
-    assert(r.ok, data.error || 'The AI service is unavailable.')
+    if(data?.pass)visitPass=data.pass
+    if(!r.ok)throw Object.assign(Error(data.error||'The AI service is unavailable.'),{status:r.status})
     return data
   }
   // The status line sits beside the action the student chose.
@@ -158,9 +160,10 @@
       panel.hidden=false
       waiting.querySelector('.status').hidden=true
       waiting.querySelector('.status').style.display='none'
-      panel.innerHTML='<p>Use Cloudflare Workers AI for this visit? Your question, selected text notes, recent chat or answers for marking will be sent to Cloudflare. Leave out personal details.</p><button type="button">Allow for this visit</button><button type="button" class="plain">Cancel</button>'
+      panel.innerHTML='<p>Allow AI in this tab? Your question, selected text notes, recent chat or answers for marking will be sent to Cloudflare. Leave out personal details.</p><button type="button">Allow for this visit</button><button type="button" class="plain">Cancel</button>'
       panel.querySelector('button').onclick=()=>{
         verifiedConsent=true
+        try{sessionStorage.setItem('stoichio-consent-4','yes')}catch{}
         panel.hidden=true
         const line=waiting.querySelector('.status')
         line.hidden=false;line.style.display=''
@@ -230,11 +233,16 @@
     assert(JSON.stringify(data).length<=25000,'Use shorter notes or a smaller set.')
     if(!verifiedConsent)await inlineConsent()
     waiting.querySelector('.cancel-task').hidden=false
-    const label=data.task==='Ask'?'Preparing your answer…':data.task==='Mark'?'Reviewing your working…':data.task==='Guide'?'Writing your guide…':'Creating items '+(1+data.offset)+'–'+(data.offset+data.count)+'…'
+    const label=data.task==='Ask'?'Preparing your answer…':data.task==='Mark'?'Reviewing your working…':data.task==='Guide'?'Writing your guide…':waiting.querySelector('output').textContent
     statusLine(label)
+    const send=auth=>requestJSON('/ai',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...auth,data,v4:true})})
+    if(visitPass){
+      try{return await send({pass:visitPass})}
+      catch(e){if(e.status!==401)throw e;visitPass=''}
+    }
     const token=await verification()
     statusLine(label)
-    return requestJSON('/ai',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,data})})
+    return send({token})
   }
 
   const setup = remote
@@ -397,6 +405,8 @@
     if (remove && !confirm('Permanently erase this workspace?')) return
     await serial
     if (remove) localStorage.removeItem(profile ? prefix + profile : guest)
+    visitPass='';verifiedConsent=false
+    try{sessionStorage.removeItem('stoichio-consent-4')}catch{}
     profile = ''
     key = salt = undefined
     db = JSON.parse(localStorage.getItem(guest)) || fresh()
@@ -421,11 +431,11 @@
       Ask: () => builder(true),
       Notes: notes,
       Cards: cards,
-      Lab: () => ChemLab.html(),
+      Lab: labs,
       Profile: profileView,
     }[p]()
     if (p === 'Create') mode()
-    if (p === 'Lab') ChemLab.draw()
+    if(p==='Lab')filterLabs()
   }
   window.studio = studio
   const folder = () =>
@@ -495,7 +505,7 @@
               s.kind,
               s.folder,
               s.difficulty,
-              stat(s),
+              !s.done&&s.goal>s.items.length?s.items.length+' of '+s.goal+' ready · Resume':stat(s),
               new Date(s.date).toLocaleDateString('en-AU'),
             ]
               .filter(Boolean)
@@ -826,7 +836,7 @@
           check('instant', 'Feedback after each question', k === 'Quiz')
         : '')
     $('example').innerHTML = ai
-      ? ''
+      ? k==='Worksheet'?hint('Untimed worksheets save as you go. If you stop early, reopen the worksheet in Library and select Resume.') : ''
       : hint(
           'Try viscosity, electrolysis, organic chemistry, bonding or stoichiometry.',
         )
@@ -997,6 +1007,9 @@
           q.correct.every((a) => q.options.includes(a)),
       )
     if (format === 'Multiple selection') assert(q.correct.length > 1)
+    if (['Multiple choice','True or false'].includes(format)) assert(q.correct.length===1)
+    if (format==='True or false') assert(q.options.length===2)
+    if (q.options.length===0) assert(q.correct.length===0)
     if (format === 'Graph analysis') assert(ChemLab.graph(q.graph))
     if (kind === 'Learn') {
       assert(
@@ -1005,40 +1018,55 @@
       validate(q.follow, 'Quiz', 'Multiple choice')
     }
   }
-  async function generate(s, n) {
-    const items = [],
-      seen = new Set(s.items.map(clean))
-    while (items.length < n) {
-      const count = Math.min(s.kind === 'Learn' ? 2 : 5, n - items.length)
-      notify(
-        'Creating items ' +
-          (items.length + 1) +
-          '–' +
-          (items.length + count) +
-          ' of ' +
-          n +
-          '…',
-        true,
-      )
-      const out = await post('ai', {
-        ...context(s),
-        task: s.kind,
-        count,
-        offset: s.items.length + items.length,
-        avoid: [...s.items, ...items].map((q) => q.q.slice(0, 100)),
-      })
-      assert(Array.isArray(out.items) && out.items.length === count)
-      for (const q of out.items) {
-        validate(q, s.kind, s.format)
-        assert(
-          !seen.has(clean(q)),
-          'A repeated question came back. Try a more specific topic or a smaller set.',
-        )
+  async function generate(s,n,checkpoint){
+    const items=[],seen=new Set(s.items.map(clean)),goal=s.items.length+n
+    let failures=0,repairs=0
+    while(items.length<n){
+      if(controller.signal.aborted)throw cancelled()
+      const count=Math.min(s.kind==='Learn'?2:failures?2:5,n-items.length)
+      const offset=s.items.length+items.length
+      const label=offset+' of '+goal+' ready · '+(failures?'Retrying missing questions…':'Creating '+(offset+1)+(count>1?'–'+(offset+count):'')+'…')
+      statusLine(label)
+      let out
+      try{
+        out=await post('ai',{...context(s),task:s.kind,count,offset,
+          avoid:[...s.items,...items].map(q=>q.q.slice(0,150))})
+      }catch(e){
+        if(e.status!==502||failures>=1)throw e
+        out={}
+      }
+      const before=items.length
+      for(const q of Array.isArray(out.items)?out.items:[]){
+        try{validate(q,s.kind,s.format)}catch{continue}
+        if(seen.has(clean(q)))continue
         seen.add(clean(q))
         items.push(sanitise(q))
+        if(items.length-before===count)break
       }
+      if(items.length>before)checkpoint?.(items)
+      failures=before===items.length?failures+1:0
+      if(failures>=2||(items.length-before<count&&++repairs>4))
+        throw Error('The AI could not find enough distinct, complete questions. Try a broader topic.')
     }
     return items
+  }
+  async function buildSheet(s,goal){
+    const original=s.items.slice()
+    let saved=s
+    const keep=items=>{
+      if(!db.sessions.includes(saved))db.sessions.unshift(saved)
+      saved.items=original.concat(items)
+      saved.goal=saved.items.length<goal?goal:0
+      save()
+    }
+    // Work against a snapshot so a checkpoint never shifts the next offset.
+    let problem
+    try{await generate({...s,items:original},goal-original.length,keep)}
+    catch(e){problem=e}
+    if(!saved.items.length)throw problem||Error('No questions returned.')
+    if(problem&&saved.items.length===original.length)throw problem
+    open(db.sessions.indexOf(saved))
+    if(problem)notify(problem.message+' Kept '+saved.items.length+' of '+goal+'.')
   }
   function sanitise(q) {
     const {
@@ -1127,7 +1155,8 @@
       s.items = bank(topic).slice(0, count)
       assert(s.items.length, 'No questions in this bank yet.')
       if (k === 'Learn') offlineLesson(s)
-    } else s.items = await generate(s, count)
+     } else if(k==='Worksheet'&&!s.minutes)return buildSheet(s,count)
+    else s.items = await generate(s, count)
     if (k === 'Cards') {
       newDeck(topic, s.items)
       return
@@ -1243,7 +1272,7 @@
           : s.done
             ? report(s)
             : question(s)) +
-      actions(btn('Back to library', "go('Library')"))
+      actions(btn('Back to library', "go('Library')")) + related(s.topic)
     window.scrollTo(0, 0)
   }
   const qnow = () => active.items[active.pos]
@@ -1255,7 +1284,7 @@
         active.kind === 'Practice' ||
         active.topic === 'Mixed revision'
         ? ''
-        : btn('Add questions', 'more()'),
+        : !active.done&&active.goal>active.items.length?btn('Resume · '+active.items.length+' of '+active.goal+' ready','more()','primary'):active.items.length>=50?'':btn('Add questions', 'more()'),
     )
   }
   function promptHTML(q) {
@@ -1518,6 +1547,8 @@
     const s = active,
       n = Math.min(5, 50 - s.items.length)
     assert(n > 0, 'This set has reached 50 questions. Create a new session.')
+    if(s.ai&&s.kind==='Worksheet'&&!s.done&&!s.minutes)
+      return buildSheet(s,s.goal>s.items.length?s.goal:s.items.length+n)
     const more = s.ai
       ? await generate(s, n)
       : bank(s.topic)
@@ -1937,7 +1968,59 @@
       busy=false
     }
   }
+  const experiments=[
+    ['Atoms','Build an Atom','atomic structure protons neutrons electrons ions charge mass number','Change only the number of electrons. What happens to the charge?'],
+    ['Atoms','Isotopes and Atomic Mass','atomic structure relative mass abundance isotopes','Change the isotope mix. Can you predict the new average mass?'],
+    ['Bonding','Molecule Shapes','chemical bonding vsepr geometry lone pairs bond angles','Replace a bond with a lone pair. How does the shape change?'],
+    ['Bonding','Molecule Polarity','chemical bonding electronegativity polar covalent dipoles','Make two polar bonds cancel each other out. What shape works?'],
+    ['Bonding','Build a Molecule','molecular formula covalent bonding compounds atoms','Build two different molecules from the same elements. Compare their formulas.'],
+    ['Bonding','Atomic Interactions','energetics energy potential intermolecular forces attraction','Find the separation where the potential energy is lowest.'],
+    ['Reactions','Reactants, Products and Leftovers','stoichiometry moles limiting reagents reactant excess yields ratios','Make water using five hydrogen molecules and two oxygen molecules. Which reactant is left over?','reactants-products-and-leftovers'],
+    ['Reactions','Balancing Chemical Equations','balance reactions stoichiometry conservation coefficients','Balance the equation by matching the number of atoms on each side.'],
+    ['Solutions','Molarity','molar concentration moles solution mol dm dilution','Keep the amount of solute fixed. What happens if you double the volume?'],
+    ['Solutions','Concentration','solutions dilution saturated solubility evaporation','Evaporate some water. When does solid solute appear?'],
+    ['Acids and bases','pH Scale','acid bases alkali neutral ph acidity hydronium hydroxide','Dilute an acid with water. Which way does the pH move?'],
+    ['Acids and bases','Acid-Base Solutions','acid base alkali ph strength ionisation conductivity','Compare a strong and a weak acid at equal concentration.'],
+    ['Particles','States of Matter','particles solids liquids gases melting boiling phase changes heat','Heat the particles. How do their spacing and motion change?'],
+    ['Particles','Gas Properties','pressure gases volume temperature gas laws kinetic theory','Keep the volume fixed and heat the gas. Track the pressure.'],
+    ['Particles','Diffusion','particles gases diffusion kinetic theory temperature','Compare mixing at two temperatures. What changes?']
+  ]
+  function simLink([group,name,terms,task,slug]){
+    const id=slug||name.toLowerCase().replaceAll(' ','-')
+    return '<a target="_blank" rel="noopener noreferrer" href="https://phet.colorado.edu/sims/html/'+id+'/latest/'+id+'_en.html" style="color:#00654e;text-decoration:underline;font-weight:650">'+E(name)+' ↗</a>'
+  }
+  function related(topic){
+    const words=String(topic).toLowerCase().match(/[a-z]+/g)||[]
+    const hits=experiments.map(x=>[x,words.filter(w=>(w.length>3||w==='ph')&&(' '+x[2]+' '+x[1].toLowerCase()+' ').includes(' '+w+' ')).length])
+      .filter(x=>x[1]).sort((a,b)=>b[1]-a[1]).slice(0,2)
+    return hits.length?'<aside class="bond-lab"><h3>Explore with PhET</h3>'+hits.map(([x])=>'<p>'+simLink(x)+' · '+E(x[3])+'</p>').join('')+'<small>University of Colorado Boulder · Opens in a new tab</small></aside>':''
+  }
+  function labs(){
+    return h('Chemistry labs')+hint('Choose a simulation from PhET Interactive Simulations, University of Colorado Boulder. Each lab opens in a new tab.')+
+      '<div class="fields">'+input('sim-filter','Find a lab','','search','placeholder="Try limiting reagents or pH" oninput="S.filterLabs()"')+
+      select('sim-group','Topic',['All topics',...new Set(experiments.map(x=>x[0]))]).replace('<select','<select onchange="S.filterLabs()"')+'</div><p id="sim-total" aria-live="polite"></p><div id="sim-results" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:16px"></div>'
+  }
+  function filterLabs(){
+    const group=val('sim-group'),words=val('sim-filter').toLowerCase().split(/\s+/)
+    const hits=experiments.filter(x=>(group==='All topics'||x[0]===group)&&words.every(w=>x.join(' ').toLowerCase().includes(w)))
+    $('sim-total').textContent=hits.length?hits.length+' simulation'+(hits.length===1?'':'s'):'No matches. Try a shorter search or choose All topics.'
+    $('sim-results').innerHTML=hits.map(x=>'<article class="wash"><small>'+E(x[0])+'</small><h3>'+simLink(x)+'</h3><p>'+E(x[3])+'</p></article>').join('')
+  }
+  const lessonArea=$('lesson-content')
+  if(lessonArea){
+    const attach=()=>{
+      const article=lessonArea.querySelector('.lesson')
+      if(article&&!article.querySelector('.sim-links')){
+        const links=related(article.querySelector('h2')?.textContent)
+        if(links)article.insertAdjacentHTML('beforeend','<div class="sim-links">'+links+'</div>')
+      }
+    }
+    new MutationObserver(attach).observe(lessonArea,{childList:true})
+    attach()
+  }
+
   window.S = {
+    filterLabs,
     run,
     go: studio,
     filter: (f) => (desk.innerHTML = library(f)),
